@@ -1,5 +1,11 @@
-import { useState } from 'preact/hooks';
-import { AVAILABLE_ICONS } from '../data/defaults';
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import {
+  cacheExerciseOffline,
+  findBest3dMatch,
+  loadCatalog3d,
+  type CatalogExercise,
+} from '../data/catalog3d';
+import type { Sex } from '../player';
 import { parseImportedState } from '../storage';
 import type { AppSettings, Exercise, WorkoutAppState, WorkoutSplit } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -11,6 +17,7 @@ interface WorkoutEditorProps {
   onImportState: (next: WorkoutAppState) => void;
   onResetDefaults: () => void;
   onNotify: (msg: string) => void;
+  onPreview3d: (exercise: CatalogExercise) => void;
 }
 
 function makeId(prefix: string): string {
@@ -27,6 +34,7 @@ export function WorkoutEditor({
   onImportState,
   onResetDefaults,
   onNotify,
+  onPreview3d,
 }: WorkoutEditorProps) {
   const [selectedSplitIdx, setSelectedSplitIdx] = useState(
     Math.min(state.activeSplitIndex, Math.max(0, state.workouts.length - 1))
@@ -34,6 +42,25 @@ export function WorkoutEditor({
   const [newSplitName, setNewSplitName] = useState('');
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [importError, setImportError] = useState('');
+  const [catalog, setCatalog] = useState<CatalogExercise[]>([]);
+  const [showDbPicker, setShowDbPicker] = useState(false);
+  const [dbQuery, setDbQuery] = useState('');
+
+  useEffect(() => {
+    void loadCatalog3d().then(setCatalog).catch(() => {});
+  }, []);
+
+  const dbMatches = useMemo(() => {
+    const q = dbQuery.trim().toLowerCase();
+    const list = q
+      ? catalog.filter(
+          (item) =>
+            item.name.toLowerCase().includes(q) ||
+            item.muscles.some((m) => m.name.toLowerCase().includes(q))
+        )
+      : catalog;
+    return list.slice(0, 25);
+  }, [catalog, dbQuery]);
 
   const split = state.workouts[selectedSplitIdx] ?? state.workouts[0];
 
@@ -84,6 +111,28 @@ export function WorkoutEditor({
       ...w,
       exercises: [...w.exercises, newEx],
     }));
+  };
+
+  const addExerciseFrom3dDb = (item: CatalogExercise) => {
+    if (!split) return;
+    const newEx: Exercise = {
+      id: makeId('ex'),
+      name: item.name,
+      sets: 3,
+      reps: 10,
+      completedSets: 0,
+      pr: 0,
+      exercise3dId: item.id,
+    };
+    updateSplit(selectedSplitIdx, (w) => ({
+      ...w,
+      exercises: [...w.exercises, newEx],
+    }));
+    const sex: Sex = state.settings.preferredSex ?? 'male';
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      void cacheExerciseOffline(item.id, sex).catch(() => {});
+    }
+    onNotify(`Added "${item.name}" with 3D animation`);
   };
 
   const updateExercise = (exIdx: number, patch: Partial<Exercise>) => {
@@ -190,6 +239,24 @@ export function WorkoutEditor({
               <option value={180}>180s</option>
             </select>
           </div>
+
+          <div class="field-inline">
+            <label for="default-sex">3D body model</label>
+            <select
+              id="default-sex"
+              class="select-input"
+              value={state.settings.preferredSex ?? 'male'}
+              onChange={(e) =>
+                onUpdateSettings({
+                  ...state.settings,
+                  preferredSex: (e.target as HTMLSelectElement).value as Sex,
+                })
+              }
+            >
+              <option value="male">Male</option>
+              <option value="female">Female</option>
+            </select>
+          </div>
         </div>
       </section>
 
@@ -254,106 +321,185 @@ export function WorkoutEditor({
 
             <div class="editor-exercises-header">
               <h3>Exercises ({split.exercises.length})</h3>
-              <button type="button" class="btn btn-sm btn-primary" onClick={addExercise}>
-                + Add Exercise
-              </button>
+              <div class="editor-add-actions">
+                <button
+                  type="button"
+                  class={`btn btn-sm ${showDbPicker ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setShowDbPicker((v) => !v)}
+                >
+                  {showDbPicker ? 'Hide 3D DB' : '+ Add from 3D DB'}
+                </button>
+                <button type="button" class="btn btn-sm btn-primary" onClick={addExercise}>
+                  + Custom
+                </button>
+              </div>
             </div>
 
-            <div class="editor-exercise-list">
-              {split.exercises.map((ex, exIdx) => (
-                <div key={ex.id} class="editor-exercise-item">
-                  <div class="editor-ex-top">
-                    <div class="field-group flex-1">
-                      <label for={`ex-name-${ex.id}`}>Name</label>
-                      <input
-                        id={`ex-name-${ex.id}`}
-                        type="text"
-                        class="text-input"
-                        value={ex.name}
-                        onInput={(e) =>
-                          updateExercise(exIdx, { name: (e.target as HTMLInputElement).value })
-                        }
-                      />
+            {showDbPicker && (
+              <div class="db-picker-box">
+                <input
+                  type="search"
+                  class="text-input"
+                  placeholder="Search 680 3D exercises (e.g. Bench Press, Squat, Curl)..."
+                  aria-label="Search 3D animation database"
+                  value={dbQuery}
+                  onInput={(e) => setDbQuery((e.target as HTMLInputElement).value)}
+                />
+                <div class="db-picker-list">
+                  {dbMatches.map((item) => (
+                    <div key={item.id} class="db-picker-row">
+                      <div class="db-picker-info">
+                        <strong>{item.name}</strong>
+                        <span>{item.muscles.slice(0, 2).map((m) => m.name).join(', ')}</span>
+                      </div>
+                      <div class="db-picker-btns">
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-ghost"
+                          onClick={() => onPreview3d(item)}
+                        >
+                          Preview
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-primary"
+                          onClick={() => addExerciseFrom3dDb(item)}
+                        >
+                          + Add
+                        </button>
+                      </div>
                     </div>
-                    <div class="reorder-btns">
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-secondary"
-                        onClick={() => moveExercise(exIdx, -1)}
-                        disabled={exIdx === 0}
-                        aria-label={`Move ${ex.name} up`}
-                      >
-                        ↑
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-secondary"
-                        onClick={() => moveExercise(exIdx, 1)}
-                        disabled={exIdx === split.exercises.length - 1}
-                        aria-label={`Move ${ex.name} down`}
-                      >
-                        ↓
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-danger-soft"
-                        onClick={() => deleteExercise(exIdx)}
-                        aria-label={`Delete ${ex.name}`}
-                      >
-                        ✕
-                      </button>
-                    </div>
-                  </div>
-
-                  <div class="editor-ex-grid">
-                    <div class="field-group">
-                      <label for={`ex-sets-${ex.id}`}>Sets</label>
-                      <input
-                        id={`ex-sets-${ex.id}`}
-                        type="text"
-                        inputMode="numeric"
-                        class="text-input"
-                        value={ex.sets}
-                        onChange={(e) => {
-                          const v = Math.max(1, parseInt((e.target as HTMLInputElement).value, 10) || 1);
-                          updateExercise(exIdx, { sets: v });
-                        }}
-                      />
-                    </div>
-                    <div class="field-group">
-                      <label for={`ex-reps-${ex.id}`}>Reps</label>
-                      <input
-                        id={`ex-reps-${ex.id}`}
-                        type="text"
-                        inputMode="numeric"
-                        class="text-input"
-                        value={ex.reps}
-                        onChange={(e) => {
-                          const v = Math.max(1, parseInt((e.target as HTMLInputElement).value, 10) || 1);
-                          updateExercise(exIdx, { reps: v });
-                        }}
-                      />
-                    </div>
-                    <div class="field-group">
-                      <label for={`ex-icon-${ex.id}`}>Icon</label>
-                      <select
-                        id={`ex-icon-${ex.id}`}
-                        class="select-input"
-                        value={ex.iconId}
-                        onChange={(e) =>
-                          updateExercise(exIdx, { iconId: (e.target as HTMLSelectElement).value })
-                        }
-                      >
-                        {AVAILABLE_ICONS.map((ic) => (
-                          <option key={ic.id} value={ic.id}>
-                            {ic.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
+                  ))}
+                  {dbMatches.length === 0 && (
+                    <p class="db-picker-empty">No 3D exercises match "{dbQuery}".</p>
+                  )}
                 </div>
-              ))}
+              </div>
+            )}
+
+            <div class="editor-exercise-list">
+              {split.exercises.map((ex, exIdx) => {
+                const matched3d =
+                  (ex.exercise3dId ? catalog.find((c) => c.id === ex.exercise3dId) : null) ??
+                  findBest3dMatch(ex.name, catalog);
+                return (
+                  <div key={ex.id} class="editor-exercise-item">
+                    <div class="editor-ex-top">
+                      <div class="field-group flex-1">
+                        <label for={`ex-name-${ex.id}`}>Name</label>
+                        <input
+                          id={`ex-name-${ex.id}`}
+                          type="text"
+                          class="text-input"
+                          value={ex.name}
+                          onInput={(e) =>
+                            updateExercise(exIdx, { name: (e.target as HTMLInputElement).value })
+                          }
+                        />
+                      </div>
+                      <div class="reorder-btns">
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-secondary"
+                          onClick={() => moveExercise(exIdx, -1)}
+                          disabled={exIdx === 0}
+                          aria-label={`Move ${ex.name} up`}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-secondary"
+                          onClick={() => moveExercise(exIdx, 1)}
+                          disabled={exIdx === split.exercises.length - 1}
+                          aria-label={`Move ${ex.name} down`}
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-danger-soft"
+                          onClick={() => deleteExercise(exIdx)}
+                          aria-label={`Delete ${ex.name}`}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="editor-ex-grid">
+                      <div class="field-group">
+                        <label for={`ex-sets-${ex.id}`}>Sets</label>
+                        <input
+                          id={`ex-sets-${ex.id}`}
+                          type="text"
+                          inputMode="numeric"
+                          class="text-input"
+                          value={ex.sets}
+                          onChange={(e) => {
+                            const v = Math.max(1, parseInt((e.target as HTMLInputElement).value, 10) || 1);
+                            updateExercise(exIdx, { sets: v });
+                          }}
+                        />
+                      </div>
+                      <div class="field-group">
+                        <label for={`ex-reps-${ex.id}`}>Reps</label>
+                        <input
+                          id={`ex-reps-${ex.id}`}
+                          type="text"
+                          inputMode="numeric"
+                          class="text-input"
+                          value={ex.reps}
+                          onChange={(e) => {
+                            const v = Math.max(1, parseInt((e.target as HTMLInputElement).value, 10) || 1);
+                            updateExercise(exIdx, { reps: v });
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    {catalog.length > 0 && (
+                      <div class="editor-3d-link-row">
+                        <div class="field-group flex-1">
+                          <label for={`ex-3d-${ex.id}`}>
+                            3D Animation {!ex.exercise3dId && matched3d ? '(Auto-matched)' : ''}
+                          </label>
+                          <select
+                            id={`ex-3d-${ex.id}`}
+                            class="select-input"
+                            value={ex.exercise3dId ?? ''}
+                            onChange={(e) => {
+                              const nextId = (e.target as HTMLSelectElement).value || undefined;
+                              updateExercise(exIdx, { exercise3dId: nextId });
+                              if (nextId && (typeof navigator === 'undefined' || navigator.onLine)) {
+                                void cacheExerciseOffline(nextId, state.settings.preferredSex ?? 'male').catch(() => {});
+                              }
+                            }}
+                          >
+                            <option value="">
+                              {matched3d ? `Auto: ${matched3d.name}` : 'Auto-match by name'}
+                            </option>
+                            {catalog.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        {matched3d && (
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-3d"
+                            onClick={() => onPreview3d(matched3d)}
+                          >
+                            3D View
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

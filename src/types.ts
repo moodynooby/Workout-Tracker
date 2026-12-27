@@ -5,8 +5,9 @@ export interface Exercise {
   reps: number;
   completedSets: number;
   pr: number;
-  iconId: string;
+  iconId?: string;
   iconAlt?: string;
+  exercise3dId?: string;
 }
 
 export interface WorkoutSplit {
@@ -36,6 +37,7 @@ export interface AppSettings {
   soundEnabled: boolean;
   autoStartTimer: boolean;
   defaultRestSeconds: number;
+  preferredSex?: 'male' | 'female';
 }
 
 export interface WorkoutAppState {

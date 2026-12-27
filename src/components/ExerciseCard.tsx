@@ -6,6 +6,7 @@ interface ExerciseCardProps {
   onIncrementSet: () => void;
   onDecrementSet: () => void;
   onUpdatePr: (newPr: number) => void;
+  onView3d?: (exercise: Exercise) => void;
 }
 
 export function ExerciseCard({
@@ -13,6 +14,7 @@ export function ExerciseCard({
   onIncrementSet,
   onDecrementSet,
   onUpdatePr,
+  onView3d,
 }: ExerciseCardProps) {
   const [prDraft, setPrDraft] = useState(String(exercise.pr));
   const [justUpdatedPr, setJustUpdatedPr] = useState(false);
@@ -56,12 +58,16 @@ export function ExerciseCard({
           </span>
         </div>
 
-        <div class="exercise-icons" aria-hidden="true">
-          <img class="exercise-icon" src={`./icons/${exercise.iconId}.png`} alt="" loading="lazy" />
-          {exercise.iconAlt && (
-            <img class="exercise-icon" src={`./icons/${exercise.iconAlt}.png`} alt="" loading="lazy" />
-          )}
-        </div>
+        {onView3d && (
+          <button
+            type="button"
+            class="btn btn-sm btn-3d"
+            onClick={() => onView3d(exercise)}
+            aria-label={`View 3D form for ${exercise.name}`}
+          >
+            3D Form
+          </button>
+        )}
       </div>
 
       <div class="set-row">

@@ -1,9 +1,17 @@
 import type { User } from 'firebase/auth';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { Exercise3DModal } from './components/Exercise3DModal';
 import { ExerciseCard } from './components/ExerciseCard';
 import { HistoryView } from './components/HistoryView';
+import { Library3DView } from './components/Library3DView';
 import { RestTimer } from './components/RestTimer';
 import { WorkoutEditor } from './components/WorkoutEditor';
+import {
+  cacheExerciseOffline,
+  findBest3dMatch,
+  loadCatalog3d,
+  type CatalogExercise,
+} from './data/catalog3d';
 import { createDefaultState, EXP_PER_LEVEL, EXP_PER_SET } from './data/defaults';
 import {
   getStandaloneUrl,
@@ -13,11 +21,12 @@ import {
   subscribeAuth,
   subscribeUserWorkoutState,
 } from './firebase';
+import type { Sex } from './player';
 import { loadState, saveState } from './storage';
-import type { AppSettings, WorkoutAppState, WorkoutSplit } from './types';
+import type { AppSettings, Exercise, WorkoutAppState, WorkoutSplit } from './types';
 import { playChime } from './utils/sound';
 
-type ActiveTab = 'workout' | 'editor' | 'history';
+type ActiveTab = 'workout' | 'library' | 'editor' | 'history';
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -34,9 +43,24 @@ export function App() {
   const [user, setUser] = useState<User | null>(null);
   const [syncStatus, setSyncStatus] = useState<'local' | 'syncing' | 'synced' | 'error'>('local');
   const [showBrowserSignInLink, setShowBrowserSignInLink] = useState(false);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [modal3dExercise, setModal3dExercise] = useState<CatalogExercise | null>(null);
   const skipNextCloudPush = useRef(false);
   const stateRef = useRef(state);
   stateRef.current = state;
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   useEffect(() => {
     saveState(state);
@@ -319,6 +343,75 @@ export function App() {
     notify('History cleared.');
   };
 
+  const preferredSex: Sex = state.settings.preferredSex ?? 'male';
+
+  const handleChangeSex = (sex: Sex) => {
+    setState((prev) => ({
+      ...prev,
+      settings: { ...prev.settings, preferredSex: sex },
+    }));
+  };
+
+  const handleViewExercise3d = async (ex: Exercise) => {
+    try {
+      const catalog = await loadCatalog3d();
+      const match =
+        (ex.exercise3dId ? catalog.find((c) => c.id === ex.exercise3dId) : null) ??
+        findBest3dMatch(ex.name, catalog);
+      if (match) {
+        setModal3dExercise(match);
+      } else {
+        notify(`No 3D match found for "${ex.name}". Pick one in Editor or 3D Guide.`);
+      }
+    } catch {
+      notify('Could not load 3D exercise catalog.');
+    }
+  };
+
+  const handleAddExerciseFrom3d = (item: CatalogExercise) => {
+    if (!activeSplit) return;
+    const n = item.name.toLowerCase();
+    const primary = (item.muscles[0]?.name ?? '').toLowerCase();
+    const iconId =
+      n.includes('treadmill') || n.includes('run') || n.includes('cardio')
+        ? 'cardio_2'
+        : n.includes('cable') || n.includes('pulldown') || n.includes('pushdown')
+          ? 'cable_3'
+          : primary.includes('quad') || primary.includes('glute') || primary.includes('hamstring')
+            ? 'leg_1'
+            : primary.includes('bicep') || n.includes('curl')
+              ? 'hand'
+              : 'chest_1';
+
+    setState((prev) => ({
+      ...prev,
+      workouts: prev.workouts.map((w, idx) =>
+        idx !== activeSplitIdx
+          ? w
+          : {
+              ...w,
+              exercises: [
+                ...w.exercises,
+                {
+                  id: makeId('ex'),
+                  name: item.name,
+                  sets: 3,
+                  reps: 10,
+                  completedSets: 0,
+                  pr: 0,
+                  iconId,
+                  exercise3dId: item.id,
+                },
+              ],
+            }
+      ),
+    }));
+    if (isOnline) {
+      void cacheExerciseOffline(item.id, preferredSex).catch(() => {});
+    }
+    notify(`Added "${item.name}" to ${activeSplit.name}`);
+  };
+
   const expPercent = Math.min(100, Math.round((state.exp / EXP_PER_LEVEL) * 100));
 
   return (
@@ -357,14 +450,16 @@ export function App() {
         </div>
 
         <div class="sync-row">
-          <span class={`sync-pill sync-${syncStatus}`}>
-            {user
-              ? syncStatus === 'synced'
-                ? `Cloud Synced (${user.email ?? 'Signed in'})`
-                : syncStatus === 'syncing'
-                  ? 'Syncing...'
-                  : 'Sync Error (Saved Locally)'
-              : 'Local Only — Sign in to sync across devices'}
+          <span class={`sync-pill sync-${isOnline ? syncStatus : 'offline'}`}>
+            {!isOnline
+              ? 'Offline Mode — Saved Locally'
+              : user
+                ? syncStatus === 'synced'
+                  ? `Cloud Synced (${user.email ?? 'Signed in'})`
+                  : syncStatus === 'syncing'
+                    ? 'Syncing...'
+                    : 'Sync Error (Saved Locally)'
+                : 'Local Only — Sign in to sync across devices'}
           </span>
           {showBrowserSignInLink && !user && (
             <a
@@ -396,6 +491,14 @@ export function App() {
             onClick={() => setActiveTab('workout')}
           >
             Workout
+          </button>
+          <button
+            type="button"
+            class={`nav-tab ${activeTab === 'library' ? 'nav-tab-active' : ''}`}
+            aria-current={activeTab === 'library' ? 'page' : undefined}
+            onClick={() => setActiveTab('library')}
+          >
+            3D Guide
           </button>
           <button
             type="button"
@@ -450,12 +553,13 @@ export function App() {
                     onIncrementSet={() => handleIncrementSet(idx)}
                     onDecrementSet={() => handleDecrementSet(idx)}
                     onUpdatePr={(newPr) => handleUpdatePr(idx, newPr)}
+                    onView3d={(item) => void handleViewExercise3d(item)}
                   />
                 ))}
               </div>
             ) : (
               <p class="empty-state">
-                No exercises in this split yet. Switch to the <strong>Editor</strong> tab to add exercises.
+                No exercises in this split yet. Switch to the <strong>Editor</strong> or <strong>3D Guide</strong> tab to add exercises.
               </p>
             )}
 
@@ -470,6 +574,17 @@ export function App() {
           </>
         )}
 
+        {activeTab === 'library' && (
+          <Library3DView
+            activeSplit={activeSplit}
+            sex={preferredSex}
+            onChangeSex={handleChangeSex}
+            onOpen3d={(ex) => setModal3dExercise(ex)}
+            onAddExerciseToSplit={handleAddExerciseFrom3d}
+            onNotify={notify}
+          />
+        )}
+
         {activeTab === 'editor' && (
           <WorkoutEditor
             state={state}
@@ -478,6 +593,7 @@ export function App() {
             onImportState={(next) => setState(next)}
             onResetDefaults={handleResetDefaults}
             onNotify={notify}
+            onPreview3d={(ex) => setModal3dExercise(ex)}
           />
         )}
 
@@ -489,6 +605,14 @@ export function App() {
           />
         )}
       </main>
+
+      <Exercise3DModal
+        exercise={modal3dExercise}
+        sex={preferredSex}
+        onChangeSex={handleChangeSex}
+        onClose={() => setModal3dExercise(null)}
+        onCached={() => notify('Exercise cached for offline viewing!')}
+      />
 
       {toast && (
         <div class="toast" role="status" aria-live="polite">

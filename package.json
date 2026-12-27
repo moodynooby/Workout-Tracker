@@ -9,8 +9,10 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@types/three": "^0.188.0",
     "firebase": "^13.5.1",
-    "preact": "^11.3.0"
+    "preact": "^11.3.0",
+    "three": "^0.188.0"
   },
   "devDependencies": {
     "@preact/preset-vite": "^2.10.6",
