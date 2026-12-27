@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyCOoURnpDZonFiefitFHaF30S0hNrDLf-E",
+  "appId": "1:282663472441:web:101634e3b8789a9201ace8",
+  "authDomain": "workout-tracker-app-2026.firebaseapp.com",
+  "messagingSenderId": "282663472441",
+  "projectId": "workout-tracker-app-2026",
+  "projectNumber": "282663472441",
+  "storageBucket": "workout-tracker-app-2026.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "workout-tracker-db"
+}

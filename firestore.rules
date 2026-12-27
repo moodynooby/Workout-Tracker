@@ -1,0 +1,105 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// Collection users (ID: {userId}) -> UserWorkoutState:
+//   uid: string (required, immutable, == request.auth.uid, size <= 128)
+//   version: int (required, == 2)
+//   level: int (required, >= 1, <= 10000)
+//   exp: int (required, >= 0, < 100)
+//   activeSplitIndex: int (required, >= 0, < 30)
+//   workouts: list (required, size <= 30)
+//   history: list (required, size <= 100)
+//   prLog: list (required, size <= 100)
+//   settings: map (required, keys only ['soundEnabled', 'autoStartTimer', 'defaultRestSeconds'])
+//   updatedAt: string (required, size <= 64)
+//
+// Access Matrix:
+// Collection users/{userId}:
+//   get: owner (request.auth.uid == userId)
+//   list: denied
+//   create: owner (uid == userId && uid == request.auth.uid && isValidWorkoutState)
+//   update: owner (uid immutable && isValidWorkoutState)
+//   delete: owner (request.auth.uid == userId)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidSettings(s) {
+      return s is map
+        && s.keys().hasAll(['soundEnabled', 'autoStartTimer', 'defaultRestSeconds'])
+        && s.keys().hasOnly(['soundEnabled', 'autoStartTimer', 'defaultRestSeconds'])
+        && s.soundEnabled is bool
+        && s.autoStartTimer is bool
+        && s.defaultRestSeconds is int
+        && s.defaultRestSeconds >= 15
+        && s.defaultRestSeconds <= 600;
+    }
+
+    function isValidWorkoutState(data) {
+      return hasRequiredFields([
+          'uid', 'version', 'level', 'exp', 'activeSplitIndex',
+          'workouts', 'history', 'prLog', 'settings', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'uid', 'version', 'level', 'exp', 'activeSplitIndex',
+          'workouts', 'history', 'prLog', 'settings', 'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid.size() > 0
+        && data.uid.size() <= 128
+        && data.version is int
+        && data.version == 2
+        && data.level is int
+        && data.level >= 1
+        && data.level <= 10000
+        && data.exp is int
+        && data.exp >= 0
+        && data.exp < 100
+        && data.activeSplitIndex is int
+        && data.activeSplitIndex >= 0
+        && data.activeSplitIndex < 30
+        && data.workouts is list
+        && data.workouts.size() <= 30
+        && data.history is list
+        && data.history.size() <= 100
+        && data.prLog is list
+        && data.prLog.size() <= 100
+        && isValidSettings(data.settings)
+        && data.updatedAt is string
+        && data.updatedAt.size() > 0
+        && data.updatedAt.size() <= 64;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && request.resource.data.uid == request.auth.uid
+        && isValidWorkoutState(request.resource.data);
+      allow update: if isOwner(userId)
+        && areImmutableFieldsUnchanged(['uid'])
+        && isValidWorkoutState(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+  }
+}
