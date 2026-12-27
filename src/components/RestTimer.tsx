@@ -313,7 +313,7 @@ export function RestTimer({
     const labelText = activeLabel || 'Rest';
     return (
       <div
-        class={`timer-mini-bar ${running ? 'timer-mini-bar-running' : ''} ${doneMessage ? 'timer-mini-bar-done' : ''}`}
+        class={`timer-mini-bar ${running ? 'timer-running' : ''} ${doneMessage ? 'timer-card-done' : ''}`}
         role="region"
         aria-label="Active rest timer"
       >
