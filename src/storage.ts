@@ -233,40 +233,110 @@ export function mergeWorkoutStates(local: WorkoutAppState, cloud: WorkoutAppStat
     b.recordedAt.localeCompare(a.recordedAt)
   );
 
+  const normalizeName = (name: string) => name.trim().toLowerCase();
+
   // Preserve highest PR & latest working weight per exercise name
   const bestPr = new Map<string, number>();
   const localCompleted = new Map<string, number>();
   const localWorking = new Map<string, number>();
   for (const w of [...cloud.workouts, ...local.workouts]) {
     for (const ex of w.exercises) {
-      const key = ex.name.trim().toLowerCase();
+      const key = normalizeName(ex.name);
       bestPr.set(key, Math.max(bestPr.get(key) ?? 0, ex.pr));
     }
   }
   for (const w of local.workouts) {
     for (const ex of w.exercises) {
-      const key = ex.name.trim().toLowerCase();
+      const key = normalizeName(ex.name);
       if (ex.completedSets > 0) localCompleted.set(key, Math.max(localCompleted.get(key) ?? 0, ex.completedSets));
       if ((ex.workingWeight ?? 0) > 0) localWorking.set(key, ex.workingWeight!);
     }
   }
 
-  const baseWorkouts = cloud.workouts.length > 0 ? cloud.workouts : local.workouts;
-  const workouts = baseWorkouts.map((w) => ({
-    ...w,
-    exercises: w.exercises.map((ex) => {
-      const key = ex.name.trim().toLowerCase();
-      const nextCompleted = Math.max(ex.completedSets, localCompleted.get(key) ?? 0);
-      const nextPr = Math.max(ex.pr, bestPr.get(key) ?? 0);
-      const nextWorking = ex.workingWeight ?? localWorking.get(key);
+  const matchedLocalSplitIndices = new Set<number>();
+  const mergedWorkouts: WorkoutSplit[] = cloud.workouts.map((cw) => {
+    const cwName = normalizeName(cw.name);
+    let matchedSplitIdx = local.workouts.findIndex(
+      (lw, idx) => !matchedLocalSplitIndices.has(idx) && lw.id === cw.id
+    );
+    if (matchedSplitIdx === -1) {
+      matchedSplitIdx = local.workouts.findIndex(
+        (lw, idx) => !matchedLocalSplitIndices.has(idx) && normalizeName(lw.name) === cwName
+      );
+    }
+
+    const matchedLocalSplit = matchedSplitIdx !== -1 ? local.workouts[matchedSplitIdx] : undefined;
+    if (matchedSplitIdx !== -1) matchedLocalSplitIndices.add(matchedSplitIdx);
+
+    const matchedLocalExIndices = new Set<number>();
+    const cloudExerciseIds = new Set(cw.exercises.map((ex) => ex.id));
+    const cloudExerciseNames = new Set(cw.exercises.map((ex) => normalizeName(ex.name)));
+
+    const mergedExercises: Exercise[] = cw.exercises.map((ex) => {
+      const key = normalizeName(ex.name);
+      let matchedEx: Exercise | undefined;
+      if (matchedLocalSplit) {
+        let matchedExIdx = matchedLocalSplit.exercises.findIndex(
+          (lex, idx) => !matchedLocalExIndices.has(idx) && lex.id === ex.id
+        );
+        if (matchedExIdx === -1) {
+          matchedExIdx = matchedLocalSplit.exercises.findIndex(
+            (lex, idx) => !matchedLocalExIndices.has(idx) && normalizeName(lex.name) === key
+          );
+        }
+        if (matchedExIdx !== -1) {
+          matchedLocalExIndices.add(matchedExIdx);
+          matchedEx = matchedLocalSplit.exercises[matchedExIdx];
+        }
+      }
+
+      const nextCompleted = Math.max(ex.completedSets, matchedEx?.completedSets ?? 0, localCompleted.get(key) ?? 0);
+      const nextPr = Math.max(ex.pr, matchedEx?.pr ?? 0, bestPr.get(key) ?? 0);
+      const nextWorking =
+        ex.workingWeight ??
+        (matchedEx && (matchedEx.workingWeight ?? 0) > 0 ? matchedEx.workingWeight : undefined) ??
+        localWorking.get(key);
+
       return {
         ...ex,
         completedSets: nextCompleted,
         pr: nextPr,
         ...(nextWorking !== undefined ? { workingWeight: nextWorking } : {}),
       };
-    }),
-  }));
+    });
+
+    if (matchedLocalSplit) {
+      for (let i = 0; i < matchedLocalSplit.exercises.length && mergedExercises.length < 50; i++) {
+        if (matchedLocalExIndices.has(i)) continue;
+        const lex = matchedLocalSplit.exercises[i];
+        const key = normalizeName(lex.name);
+        if (cloudExerciseIds.has(lex.id) || cloudExerciseNames.has(key)) continue;
+        mergedExercises.push({
+          ...lex,
+          pr: Math.max(lex.pr, bestPr.get(key) ?? 0),
+        });
+      }
+    }
+
+    return {
+      ...cw,
+      exercises: mergedExercises.slice(0, 50),
+    };
+  });
+
+  for (let i = 0; i < local.workouts.length && mergedWorkouts.length < 50; i++) {
+    if (matchedLocalSplitIndices.has(i)) continue;
+    const lw = local.workouts[i];
+    mergedWorkouts.push({
+      ...lw,
+      exercises: lw.exercises.slice(0, 50).map((ex) => ({
+        ...ex,
+        pr: Math.max(ex.pr, bestPr.get(normalizeName(ex.name)) ?? 0),
+      })),
+    });
+  }
+
+  const workouts = mergedWorkouts.slice(0, 50);
 
   const localXp = totalExpPoints(local);
   const cloudXp = totalExpPoints(cloud);

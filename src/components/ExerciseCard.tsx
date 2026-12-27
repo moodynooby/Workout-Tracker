@@ -296,16 +296,16 @@ export function ExerciseCard({
               </button>
             )}
 
-            {exercise.restSeconds && (
+            {(exercise.restSeconds ?? defaultRestSeconds) ? (
               <button
                 type="button"
                 class="meta-pill"
-                onClick={() => onStartRest(exercise.restSeconds!, exercise.name)}
-                aria-label={`Start ${exercise.restSeconds} second rest for ${exercise.name}`}
+                onClick={() => onStartRest(exercise.restSeconds ?? defaultRestSeconds!, exercise.name)}
+                aria-label={`Start ${exercise.restSeconds ?? defaultRestSeconds} second rest for ${exercise.name}`}
               >
-                Rest {exercise.restSeconds}s
+                Rest {exercise.restSeconds ?? defaultRestSeconds}s
               </button>
-            )}
+            ) : null}
 
             {onOpenPlateCalculator && !isTimed && (
               <button

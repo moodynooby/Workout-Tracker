@@ -156,7 +156,12 @@ export function App() {
   const [confirmSignOutOpen, setConfirmSignOutOpen] = useState(false);
   const [sessionSummary, setSessionSummary] = useState<SessionSummaryData | null>(null);
   const [exerciseFilter, setExerciseFilter] = useState('');
-  const [plateCalcTarget, setPlateCalcTarget] = useState<{ weightKg: number; name: string } | null>(null);
+  const [plateCalcTarget, setPlateCalcTarget] = useState<{
+    splitIdx: number;
+    exIdx: number;
+    weightKg: number;
+    name: string;
+  } | null>(null);
 
   const initialActiveSessionRef = useRef<PersistedActiveSession | null>(null);
   if (initialActiveSessionRef.current === null) {
@@ -213,13 +218,37 @@ export function App() {
     }
   }, [sessionStartedAt, sessionPrCount, sessionStartLevel]);
 
-  // Apply theme override on <html>
+  // Apply theme override on <html> and sync <meta name="theme-color">
   useEffect(() => {
     const root = document.documentElement;
-    if (state.settings.theme === 'system') {
+    const theme = state.settings.theme;
+    if (theme === 'system') {
       delete root.dataset.theme;
     } else {
-      root.dataset.theme = state.settings.theme;
+      root.dataset.theme = theme;
+    }
+
+    const head = document.head;
+    if (!head) return;
+    head.querySelectorAll('meta[name="theme-color"]').forEach((el) => el.remove());
+
+    if (theme === 'system') {
+      const lightMeta = document.createElement('meta');
+      lightMeta.name = 'theme-color';
+      lightMeta.content = '#f4f6f8';
+      lightMeta.media = '(prefers-color-scheme: light)';
+
+      const darkMeta = document.createElement('meta');
+      darkMeta.name = 'theme-color';
+      darkMeta.content = '#0f172a';
+      darkMeta.media = '(prefers-color-scheme: dark)';
+
+      head.append(lightMeta, darkMeta);
+    } else {
+      const meta = document.createElement('meta');
+      meta.name = 'theme-color';
+      meta.content = theme === 'dark' ? '#0f172a' : '#f4f6f8';
+      head.append(meta);
     }
   }, [state.settings.theme]);
 
@@ -756,11 +785,15 @@ export function App() {
     }
   };
 
-  const handleUpdateWorkingWeight = (exIdx: number, weightKg: number | undefined) => {
+  const handleUpdateWorkingWeight = (
+    exIdx: number,
+    weightKg: number | undefined,
+    splitIdx = activeSplitIdx
+  ) => {
     setState((prev) => ({
       ...prev,
       workouts: prev.workouts.map((w, wIdx) =>
-        wIdx !== activeSplitIdx
+        wIdx !== splitIdx
           ? w
           : {
               ...w,
@@ -822,6 +855,9 @@ export function App() {
     };
 
     const prevWorkouts = curr.workouts;
+    const prevStartedAt = sessionStartedAt;
+    const prevPrCount = sessionPrCount;
+    const prevStartLevel = sessionStartLevel;
     const nextSplitIndex =
       curr.workouts.length > 1 ? (activeSplitIdx + 1) % curr.workouts.length : null;
 
@@ -866,6 +902,9 @@ export function App() {
         history: prev.history.filter((h) => h.id !== entry.id),
         workouts: prevWorkouts,
       }));
+      setSessionStartedAt(prevStartedAt);
+      setSessionPrCount(prevPrCount);
+      setSessionStartLevel(prevStartLevel);
       if (user && cloudReady) {
         void deleteSessionLog(user.uid, entry.id).catch(() => setSyncStatus('error'));
       }
@@ -913,6 +952,9 @@ export function App() {
 
   const handleNewCycle = () => {
     const prevWorkouts = stateRef.current.workouts;
+    const prevStartedAt = sessionStartedAt;
+    const prevPrCount = sessionPrCount;
+    const prevStartLevel = sessionStartLevel;
     setState((prev) => ({
       ...prev,
       workouts: prev.workouts.map((w) => ({
@@ -926,6 +968,9 @@ export function App() {
     setSessionStartLevel(stateRef.current.level);
     notify('Started new cycle — all sets reset.', () => {
       setState((prev) => ({ ...prev, workouts: prevWorkouts }));
+      setSessionStartedAt(prevStartedAt);
+      setSessionPrCount(prevPrCount);
+      setSessionStartLevel(prevStartLevel);
     });
   };
 
@@ -1309,19 +1354,36 @@ export function App() {
                     <strong>{activeSplitCompleted}/{activeSplitTarget}</strong> sets · {activeSplitDoneExercises}/{activeSplit.exercises.length} exercises
                     {elapsedSeconds > 0 ? ` · ${formatDuration(elapsedSeconds)}` : ''}
                   </span>
-                  {activeSplitDoneExercises > 0 && (
-                    <button
-                      type="button"
-                      class="link-btn"
-                      onClick={() =>
-                        handleUpdateSettings({
-                          ...state.settings,
-                          collapseCompleted: !state.settings.collapseCompleted,
-                        })
-                      }
-                    >
-                      {state.settings.collapseCompleted ? 'Expand done' : 'Collapse done'}
-                    </button>
+                  {(elapsedSeconds > 4 * 3600 || activeSplitDoneExercises > 0) && (
+                    <div class="session-progress-actions">
+                      {elapsedSeconds > 4 * 3600 && (
+                        <button
+                          type="button"
+                          class="link-btn"
+                          onClick={() => {
+                            const now = Date.now();
+                            setSessionStartedAt(now);
+                            setElapsedTick((t) => t + 1);
+                          }}
+                        >
+                          Reset timer
+                        </button>
+                      )}
+                      {activeSplitDoneExercises > 0 && (
+                        <button
+                          type="button"
+                          class="link-btn"
+                          onClick={() =>
+                            handleUpdateSettings({
+                              ...state.settings,
+                              collapseCompleted: !state.settings.collapseCompleted,
+                            })
+                          }
+                        >
+                          {state.settings.collapseCompleted ? 'Expand done' : 'Collapse done'}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
                 {lastSessionHint && <span class="log-meta">{lastSessionHint}</span>}
@@ -1350,6 +1412,7 @@ export function App() {
           triggerLabel={timerTrigger.label}
           autoStart={state.settings.autoStartTimer}
           hidden={activeTab !== 'workout'}
+          onReturnToWorkout={() => setActiveTab('workout')}
           onFinished={() => {
             triggerHaptic([120, 80, 120]);
             playChime(state.settings.soundEnabled);
@@ -1397,7 +1460,7 @@ export function App() {
                           setTimerTrigger((prev) => ({ key: prev.key + 1, seconds, label }));
                         }}
                         onOpenPlateCalculator={(weightKg, name) =>
-                          setPlateCalcTarget({ weightKg, name })
+                          setPlateCalcTarget({ splitIdx: activeSplitIdx, exIdx, weightKg, name })
                         }
                       />
                     ))}
@@ -1714,6 +1777,19 @@ export function App() {
         exerciseName={plateCalcTarget?.name ?? ''}
         unit={state.settings.unit}
         onClose={() => setPlateCalcTarget(null)}
+        onApplyWeight={(weightKg) => {
+          if (!plateCalcTarget) return;
+          const { splitIdx, exIdx, name } = plateCalcTarget;
+          const curr = stateRef.current;
+          const ex = curr.workouts[splitIdx]?.exercises[exIdx];
+          if (!ex) return;
+          const prevWeight = ex.workingWeight;
+          handleUpdateWorkingWeight(exIdx, weightKg, splitIdx);
+          setPlateCalcTarget(null);
+          notify(`Updated ${name} to ${formatWeightLabel(weightKg, curr.settings.unit)}.`, () => {
+            handleUpdateWorkingWeight(exIdx, prevWeight, splitIdx);
+          });
+        }}
       />
     </div>
   );

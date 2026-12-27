@@ -9,6 +9,7 @@ interface RestTimerProps {
   autoStart?: boolean;
   hidden?: boolean;
   onFinished: () => void;
+  onReturnToWorkout?: () => void;
 }
 
 interface PersistedRestTimer {
@@ -94,6 +95,7 @@ export function RestTimer({
   triggerLabel,
   hidden = false,
   onFinished,
+  onReturnToWorkout,
 }: RestTimerProps) {
   const initialRef = useRef<PersistedRestTimer | null>(null);
   if (initialRef.current === null) {
@@ -306,6 +308,50 @@ export function RestTimer({
 
   const presets = Array.from(new Set([...PRESETS, defaultSeconds])).sort((a, b) => a - b);
   const progress = duration > 0 ? Math.max(0, Math.min(100, (remaining / duration) * 100)) : 0;
+
+  if (hidden && (running || doneMessage)) {
+    const labelText = activeLabel || 'Rest';
+    return (
+      <div
+        class={`timer-mini-bar ${running ? 'timer-mini-bar-running' : ''} ${doneMessage ? 'timer-mini-bar-done' : ''}`}
+        role="region"
+        aria-label="Active rest timer"
+      >
+        <button
+          type="button"
+          class="timer-mini-jump"
+          onClick={() => onReturnToWorkout?.()}
+          aria-label={
+            doneMessage
+              ? `${labelText} rest done. Return to workout`
+              : `${labelText} ${formatClock(remaining)} remaining. Return to workout`
+          }
+        >
+          <span class="timer-mini-label">{labelText}</span>
+          <span class="timer-mini-time" role="timer" aria-live="off">
+            {doneMessage ? 'Rest done!' : formatClock(remaining)}
+          </span>
+        </button>
+        {doneMessage ? (
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary timer-mini-action"
+            onClick={reset}
+          >
+            Dismiss
+          </button>
+        ) : (
+          <button
+            type="button"
+            class="btn btn-sm btn-primary timer-mini-action"
+            onClick={toggle}
+          >
+            {running ? 'Pause' : 'Start'}
+          </button>
+        )}
+      </div>
+    );
+  }
 
   return (
     <section

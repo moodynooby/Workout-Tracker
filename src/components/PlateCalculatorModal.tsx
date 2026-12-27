@@ -5,6 +5,7 @@ import {
   DEFAULT_PLATES_LB,
   calculateBarbellPlates,
   formatWeightValue,
+  toKg,
 } from '../utils/units';
 import { ModalDialog } from './ConfirmDialog';
 
@@ -14,6 +15,7 @@ export interface PlateCalculatorModalProps {
   exerciseName: string;
   unit: WeightUnit;
   onClose: () => void;
+  onApplyWeight?: (weightKg: number) => void;
 }
 
 const BAR_WEIGHTS: Record<WeightUnit, [number, number]> = {
@@ -46,6 +48,7 @@ export function PlateCalculatorModal({
   exerciseName,
   unit,
   onClose,
+  onApplyWeight,
 }: PlateCalculatorModalProps) {
   const inputId = useId();
   const barOptions = BAR_WEIGHTS[unit];
@@ -235,9 +238,27 @@ export function PlateCalculatorModal({
         )}
 
         <div class="dialog-actions plate-calc-actions">
-          <button type="button" class="btn btn-primary" onClick={onClose}>
-            Done
-          </button>
+          {onApplyWeight ? (
+            <>
+              <button type="button" class="btn btn-secondary" onClick={onClose}>
+                Done
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary"
+                onClick={() => {
+                  onApplyWeight(toKg(achievedTotal, unit));
+                  onClose();
+                }}
+              >
+                Apply Weight
+              </button>
+            </>
+          ) : (
+            <button type="button" class="btn btn-primary" onClick={onClose}>
+              Done
+            </button>
+          )}
         </div>
       </div>
     </ModalDialog>

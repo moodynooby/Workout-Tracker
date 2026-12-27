@@ -392,6 +392,11 @@ export function HistoryView({
     [history, selectedSplit, q]
   );
 
+  const chartWeeklyBuckets = useMemo(
+    () => (isFiltered ? buildLastEightWeeks(filteredHistory) : weeklyBuckets),
+    [isFiltered, filteredHistory, weeklyBuckets]
+  );
+
   const filteredSets = useMemo(
     () => filteredHistory.reduce((sum, entry) => sum + entry.totalSetsCompleted, 0),
     [filteredHistory]
@@ -475,6 +480,8 @@ export function HistoryView({
         <div class="panel-header-row">
           <h2 id="weekly-trend-heading" class="panel-title">
             Last 8 Weeks
+            {selectedSplit !== 'ALL' ? ` · ${selectedSplit}` : ''}
+            {q ? ` · “${searchQuery.trim()}”` : ''}
           </h2>
           {history.length > 0 && (
             <div role="group" aria-label="Weekly trend metric" class="segmented-toggle">
@@ -502,7 +509,7 @@ export function HistoryView({
             Log workouts to see your 8-week trend.
           </p>
         ) : (
-          <WeeklyTrendChart buckets={weeklyBuckets} metric={chartMetric} />
+          <WeeklyTrendChart buckets={chartWeeklyBuckets} metric={chartMetric} />
         )}
       </section>
 
