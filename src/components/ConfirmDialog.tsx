@@ -1,14 +1,16 @@
+import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef } from 'preact/hooks';
 
 interface ConfirmDialogProps {
   open: boolean;
   title: string;
-  message: string;
+  message?: string;
   confirmLabel?: string;
   cancelLabel?: string;
   destructive?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
+  children?: ComponentChildren;
 }
 
 export function ConfirmDialog({
@@ -20,6 +22,7 @@ export function ConfirmDialog({
   destructive = false,
   onConfirm,
   onCancel,
+  children,
 }: ConfirmDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -47,17 +50,35 @@ export function ConfirmDialog({
     }
   };
 
+  // Fallback light-dismiss for browsers without `closedby="any"`
+  const handleDialogClick = (e: MouseEvent) => {
+    const dialog = dialogRef.current;
+    if (!dialog || e.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    const clickedInDialog =
+      rect.top <= e.clientY &&
+      e.clientY <= rect.top + rect.height &&
+      rect.left <= e.clientX &&
+      e.clientX <= rect.left + rect.width;
+    if (!clickedInDialog) {
+      dialog.close('cancel');
+    }
+  };
+
   return (
     <dialog
       ref={dialogRef}
       class="confirm-dialog"
       aria-labelledby={titleId}
       onClose={handleClose}
+      onClick={handleDialogClick}
+      {...({ closedby: 'any' } as Record<string, string>)}
     >
       <h1 id={titleId} class="dialog-title">{title}</h1>
-      <p class="dialog-message">{message}</p>
+      {message && <p class="dialog-message">{message}</p>}
+      {children}
       <form method="dialog" class="dialog-actions">
-        <button type="submit" value="cancel" class="btn btn-secondary" autofocus>
+        <button type="submit" value="cancel" class="btn btn-secondary" autoFocus>
           {cancelLabel}
         </button>
         <button
@@ -68,6 +89,67 @@ export function ConfirmDialog({
           {confirmLabel}
         </button>
       </form>
+    </dialog>
+  );
+}
+
+interface ModalDialogProps {
+  open: boolean;
+  title: string;
+  onClose: () => void;
+  children: ComponentChildren;
+}
+
+export function ModalDialog({ open, title, onClose, children }: ModalDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    if (open && !dialog.open) {
+      dialog.showModal();
+    } else if (!open && dialog.open) {
+      dialog.close();
+    }
+  }, [open]);
+
+  const handleDialogClick = (e: MouseEvent) => {
+    const dialog = dialogRef.current;
+    if (!dialog || e.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    const clickedInDialog =
+      rect.top <= e.clientY &&
+      e.clientY <= rect.top + rect.height &&
+      rect.left <= e.clientX &&
+      e.clientX <= rect.left + rect.width;
+    if (!clickedInDialog) {
+      dialog.close();
+    }
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      class="confirm-dialog modal-dialog"
+      aria-labelledby={titleId}
+      onClose={onClose}
+      onClick={handleDialogClick}
+      {...({ closedby: 'any' } as Record<string, string>)}
+    >
+      <div class="dialog-header">
+        <h1 id={titleId} class="dialog-title">{title}</h1>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost dialog-close-btn"
+          onClick={() => dialogRef.current?.close()}
+          aria-label="Close dialog"
+        >
+          ✕
+        </button>
+      </div>
+      {children}
     </dialog>
   );
 }

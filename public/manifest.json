@@ -1,13 +1,13 @@
 {
   "name": "Workout Tracker",
-  "short_name": "WT",
-  "description": "Track sets, personal records, rest intervals, and workout history.",
+  "short_name": "Workout",
+  "description": "Track sets, working weights, personal records, rest intervals, and workout history.",
   "start_url": "./",
   "display": "standalone",
   "orientation": "portrait",
   "dir": "auto",
   "lang": "en-US",
-  "theme_color": "#0d9488",
+  "theme_color": "#0f766e",
   "background_color": "#0f172a",
   "icons": [
     {

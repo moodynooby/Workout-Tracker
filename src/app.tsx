@@ -1,98 +1,488 @@
 import type { User } from 'firebase/auth';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { ConfirmDialog, ModalDialog } from './components/ConfirmDialog';
 import { ExerciseCard } from './components/ExerciseCard';
 import { HistoryView } from './components/HistoryView';
 import { RestTimer } from './components/RestTimer';
 import { WorkoutEditor } from './components/WorkoutEditor';
-import { createDefaultState, EXP_PER_LEVEL, EXP_PER_SET } from './data/defaults';
 import {
+  createDefaultState,
+  EXP_PER_LEVEL,
+  EXP_PER_SET,
+  STARTER_TEMPLATES,
+} from './data/defaults';
+import {
+  clearCloudLogs,
+  deletePrMilestone,
+  deleteSessionLog,
+  fetchCloudWorkoutState,
   getStandaloneUrl,
-  saveUserWorkoutState,
+  savePrMilestone,
+  saveSessionLog,
+  saveUserProfile,
   signInWithGoogle,
   signOutUser,
   subscribeAuth,
-  subscribeUserWorkoutState,
+  subscribeUserHistory,
+  subscribeUserPrLog,
+  subscribeUserProfile,
+  syncFullWorkoutState,
 } from './firebase';
-import { loadState, saveState } from './storage';
-import type { AppSettings, WorkoutAppState, WorkoutSplit } from './types';
-import { playChime } from './utils/sound';
+import {
+  applyExpDelta,
+  clearLocalState,
+  hasMeaningfulLocalProgress,
+  loadState,
+  makeId,
+  mergeWorkoutStates,
+  saveState,
+} from './storage';
+import type {
+  AppSettings,
+  Exercise,
+  PrMilestone,
+  SessionLog,
+  SessionSummaryData,
+  SyncConflictData,
+  WorkoutAppState,
+  WorkoutSplit,
+} from './types';
+import { playChime, triggerHaptic } from './utils/sound';
+import { formatDuration, formatWeightLabel } from './utils/units';
 
 type ActiveTab = 'workout' | 'editor' | 'history';
 
-function makeId(prefix: string): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+interface ToastState {
+  id: number;
+  message: string;
+  undo?: () => void;
+}
+
+interface PersistedActiveSession {
+  sessionStartedAt: number | null;
+  sessionPrCount: number;
+  sessionStartLevel: number;
+}
+
+const ACTIVE_SESSION_STORAGE_KEY = 'workoutTracker.activeSession';
+
+function loadActiveSession(fallbackLevel: number): PersistedActiveSession {
+  try {
+    const raw = localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+    if (!raw) {
+      return { sessionStartedAt: null, sessionPrCount: 0, sessionStartLevel: fallbackLevel };
+    }
+    const parsed = JSON.parse(raw) as Partial<PersistedActiveSession>;
+    const sessionStartedAt =
+      typeof parsed.sessionStartedAt === 'number' &&
+      Number.isFinite(parsed.sessionStartedAt) &&
+      parsed.sessionStartedAt > 0
+        ? parsed.sessionStartedAt
+        : null;
+    const sessionPrCount =
+      typeof parsed.sessionPrCount === 'number' &&
+      Number.isFinite(parsed.sessionPrCount) &&
+      parsed.sessionPrCount >= 0
+        ? Math.trunc(parsed.sessionPrCount)
+        : 0;
+    const sessionStartLevel =
+      typeof parsed.sessionStartLevel === 'number' &&
+      Number.isFinite(parsed.sessionStartLevel) &&
+      parsed.sessionStartLevel >= 1
+        ? Math.trunc(parsed.sessionStartLevel)
+        : fallbackLevel;
+    return { sessionStartedAt, sessionPrCount, sessionStartLevel };
+  } catch {
+    return { sessionStartedAt: null, sessionPrCount: 0, sessionStartLevel: fallbackLevel };
   }
-  return `${prefix}-${Date.now().toString(36)}`;
+}
+
+function clearActiveSessionStorage() {
+  try {
+    localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function formatRelativeDay(isoDate: string): string {
+  const parsed = new Date(isoDate);
+  if (Number.isNaN(parsed.getTime())) return '';
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfThen = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfThen) / 86_400_000);
+  if (diffDays <= 0) return 'Today';
+  if (diffDays === 1) return 'Yesterday';
+  if (diffDays < 30) return `${diffDays}d ago`;
+  const months = Math.floor(diffDays / 30);
+  if (months < 12) return `${months}mo ago`;
+  const years = Math.floor(diffDays / 365);
+  return `${years}y ago`;
 }
 
 export function App() {
   const [state, setState] = useState<WorkoutAppState>(() => loadState());
   const [activeTab, setActiveTab] = useState<ActiveTab>('workout');
-  const [timerTrigger, setTimerTrigger] = useState(0);
-  const [toast, setToast] = useState<string>('');
+  const [timerTrigger, setTimerTrigger] = useState({ key: 0, seconds: undefined as number | undefined, label: undefined as string | undefined });
+  const [toast, setToast] = useState<ToastState | null>(null);
   const [user, setUser] = useState<User | null>(null);
+  const [online, setOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
   const [syncStatus, setSyncStatus] = useState<'local' | 'syncing' | 'synced' | 'error'>('local');
   const [showBrowserSignInLink, setShowBrowserSignInLink] = useState(false);
-  const skipNextCloudPush = useRef(false);
+  const [syncConflict, setSyncConflict] = useState<SyncConflictData | null>(null);
+  const [cloudReady, setCloudReady] = useState(false);
+  const [confirmNewCycleOpen, setConfirmNewCycleOpen] = useState(false);
+  const [confirmPartialLogOpen, setConfirmPartialLogOpen] = useState(false);
+  const [confirmSignOutOpen, setConfirmSignOutOpen] = useState(false);
+  const [sessionSummary, setSessionSummary] = useState<SessionSummaryData | null>(null);
+
+  const initialActiveSessionRef = useRef<PersistedActiveSession | null>(null);
+  if (initialActiveSessionRef.current === null) {
+    initialActiveSessionRef.current = loadActiveSession(state.level);
+  }
+  const [sessionStartedAt, setSessionStartedAt] = useState<number | null>(
+    () => initialActiveSessionRef.current!.sessionStartedAt
+  );
+  const [sessionPrCount, setSessionPrCount] = useState(
+    () => initialActiveSessionRef.current!.sessionPrCount
+  );
+  const [sessionStartLevel, setSessionStartLevel] = useState(
+    () => initialActiveSessionRef.current!.sessionStartLevel
+  );
+  const [elapsedTick, setElapsedTick] = useState(0);
+
+  const skipNextProfilePush = useRef(false);
+  const pendingProfileSaveRef = useRef(false);
+  const profileSaveTimerRef = useRef<number | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const userRef = useRef(user);
+  userRef.current = user;
+  const cloudReadyRef = useRef(cloudReady);
+  cloudReadyRef.current = cloudReady;
+  const toastSeqRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
 
+  // Save state locally whenever it changes
   useEffect(() => {
     saveState(state);
   }, [state]);
 
+  // Persist active session metadata across reloads
+  useEffect(() => {
+    if (sessionStartedAt === null && sessionPrCount === 0) {
+      clearActiveSessionStorage();
+      return;
+    }
+    const payload: PersistedActiveSession = {
+      sessionStartedAt,
+      sessionPrCount,
+      sessionStartLevel,
+    };
+    try {
+      localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [sessionStartedAt, sessionPrCount, sessionStartLevel]);
+
+  // Apply theme override on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (state.settings.theme === 'system') {
+      delete root.dataset.theme;
+    } else {
+      root.dataset.theme = state.settings.theme;
+    }
+  }, [state.settings.theme]);
+
+  // Track online/offline status
+  useEffect(() => {
+    const goOnline = () => setOnline(true);
+    const goOffline = () => setOnline(false);
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    return () => {
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+    };
+  }, []);
+
+  // Optional Wake Lock during active workout tab
+  useEffect(() => {
+    if (!state.settings.keepAwake || activeTab !== 'workout') return;
+    if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return;
+    let sentinel: { release: () => Promise<void> } | null = null;
+    let cancelled = false;
+    const requestLock = async () => {
+      try {
+        const wl = (navigator as unknown as { wakeLock: { request: (t: string) => Promise<{ release: () => Promise<void> }> } }).wakeLock;
+        const acquired = await wl.request('screen');
+        if (cancelled) {
+          void acquired.release().catch(() => {});
+        } else {
+          sentinel = acquired;
+        }
+      } catch {
+        // Ignore unsupported/blocked wake lock errors
+      }
+    };
+    void requestLock();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void requestLock();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVis);
+      if (sentinel) void sentinel.release().catch(() => {});
+    };
+  }, [state.settings.keepAwake, activeTab]);
+
+  // Live session elapsed clock while a session is in progress
+  useEffect(() => {
+    if (!sessionStartedAt || activeTab !== 'workout') return;
+    const id = window.setInterval(() => setElapsedTick((t) => t + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [sessionStartedAt, activeTab]);
+
+  const notify = useCallback((message: string, undo?: () => void) => {
+    toastSeqRef.current += 1;
+    const nextId = toastSeqRef.current;
+    setToast({ id: nextId, message, undo });
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((curr) => (curr && curr.id === nextId ? null : curr));
+      toastTimerRef.current = null;
+    }, undo ? 5500 : 3200);
+  }, []);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  }, []);
+
+  // Auth listener
   useEffect(() => {
     const unsubAuth = subscribeAuth((nextUser) => {
       setUser(nextUser);
       if (!nextUser) {
+        pendingProfileSaveRef.current = false;
+        if (profileSaveTimerRef.current !== null) {
+          window.clearTimeout(profileSaveTimerRef.current);
+          profileSaveTimerRef.current = null;
+        }
+        setCloudReady(false);
+        setSyncConflict(null);
         setSyncStatus('local');
       }
     });
     return unsubAuth;
   }, []);
 
+  // Initial sign-in reconciliation (never silently overwrite local progress!)
   useEffect(() => {
     if (!user) return;
+    let cancelled = false;
+    setCloudReady(false);
     setSyncStatus('syncing');
-    const unsub = subscribeUserWorkoutState(
-      user.uid,
-      (cloudState) => {
-        if (!cloudState) {
-          void saveUserWorkoutState(user.uid, stateRef.current)
-            .then(() => setSyncStatus('synced'))
-            .catch(() => setSyncStatus('error'));
+
+    const init = async () => {
+      try {
+        const cloud = await fetchCloudWorkoutState(user.uid);
+        if (cancelled) return;
+        const local = stateRef.current;
+
+        if (!cloud) {
+          await syncFullWorkoutState(user.uid, local);
+          if (cancelled) return;
+          setCloudReady(true);
+          setSyncStatus('synced');
           return;
         }
-        skipNextCloudPush.current = true;
-        setState(cloudState);
-        setSyncStatus('synced');
-      },
-      () => {
-        setSyncStatus('error');
+
+        const localHasData = hasMeaningfulLocalProgress(local);
+        const cloudHasData = hasMeaningfulLocalProgress(cloud);
+        const sameJson =
+          JSON.stringify({ ...local, settings: { ...local.settings } }) ===
+          JSON.stringify({ ...cloud, settings: { ...cloud.settings } });
+
+        if (!localHasData || sameJson) {
+          skipNextProfilePush.current = true;
+          setState(cloud);
+          setCloudReady(true);
+          setSyncStatus('synced');
+          return;
+        }
+
+        if (!cloudHasData) {
+          await syncFullWorkoutState(user.uid, local);
+          if (cancelled) return;
+          setCloudReady(true);
+          setSyncStatus('synced');
+          return;
+        }
+
+        setSyncConflict({ local, cloud });
+        setSyncStatus('local');
+      } catch {
+        if (!cancelled) {
+          setSyncStatus('error');
+        }
       }
-    );
-    return unsub;
+    };
+
+    void init();
+    return () => {
+      cancelled = true;
+    };
   }, [user]);
 
+  // Real-time listeners after conflict resolution / cloudReady
   useEffect(() => {
-    if (!user) return;
-    if (skipNextCloudPush.current) {
-      skipNextCloudPush.current = false;
+    if (!user || !cloudReady) return;
+    const unsubProfile = subscribeUserProfile(
+      user.uid,
+      (profile) => {
+        if (!profile) return;
+        skipNextProfilePush.current = true;
+        setState((prev) => ({ ...prev, ...profile }));
+        setSyncStatus('synced');
+      },
+      () => setSyncStatus('error')
+    );
+    const unsubHistory = subscribeUserHistory(
+      user.uid,
+      (history) => {
+        setState((prev) => ({ ...prev, history }));
+        setSyncStatus('synced');
+      },
+      () => setSyncStatus('error')
+    );
+    const unsubPrs = subscribeUserPrLog(
+      user.uid,
+      (prLog) => {
+        setState((prev) => ({ ...prev, prLog }));
+        setSyncStatus('synced');
+      },
+      () => setSyncStatus('error')
+    );
+    return () => {
+      unsubProfile();
+      unsubHistory();
+      unsubPrs();
+    };
+  }, [user, cloudReady]);
+
+  const flushPendingProfileSave = useCallback(() => {
+    if (profileSaveTimerRef.current !== null) {
+      window.clearTimeout(profileSaveTimerRef.current);
+      profileSaveTimerRef.current = null;
+    }
+    const activeUser = userRef.current;
+    if (!pendingProfileSaveRef.current || !activeUser || !cloudReadyRef.current) return;
+    pendingProfileSaveRef.current = false;
+    void saveUserProfile(activeUser.uid, stateRef.current)
+      .then(() => setSyncStatus('synced'))
+      .catch(() => setSyncStatus('error'));
+  }, []);
+
+  // Debounced profile/settings/workouts sync to users/{uid}
+  useEffect(() => {
+    if (!user || !cloudReady) return;
+    if (skipNextProfilePush.current) {
+      skipNextProfilePush.current = false;
+      pendingProfileSaveRef.current = false;
+      if (profileSaveTimerRef.current !== null) {
+        window.clearTimeout(profileSaveTimerRef.current);
+        profileSaveTimerRef.current = null;
+      }
       return;
     }
+    pendingProfileSaveRef.current = true;
     setSyncStatus('syncing');
-    const timer = window.setTimeout(() => {
-      void saveUserWorkoutState(user.uid, state)
+    if (profileSaveTimerRef.current !== null) {
+      window.clearTimeout(profileSaveTimerRef.current);
+    }
+    profileSaveTimerRef.current = window.setTimeout(() => {
+      profileSaveTimerRef.current = null;
+      if (!pendingProfileSaveRef.current) return;
+      pendingProfileSaveRef.current = false;
+      void saveUserProfile(user.uid, stateRef.current)
         .then(() => setSyncStatus('synced'))
         .catch(() => setSyncStatus('error'));
     }, 350);
-    return () => window.clearTimeout(timer);
-  }, [state, user]);
+    return () => {
+      if (profileSaveTimerRef.current !== null) {
+        window.clearTimeout(profileSaveTimerRef.current);
+        profileSaveTimerRef.current = null;
+      }
+    };
+  }, [state.level, state.exp, state.activeSplitIndex, state.workouts, state.settings, user, cloudReady]);
 
-  const notify = useCallback((msg: string) => {
-    setToast(msg);
-  }, []);
+  // Flush pending debounced profile sync when tab hides or page unloads
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingProfileSave();
+      }
+    };
+    const onPageHide = () => {
+      flushPendingProfileSave();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [flushPendingProfileSave]);
+
+  const resolveConflict = async (choice: 'merge' | 'cloud' | 'local') => {
+    if (!user || !syncConflict) return;
+    const { local, cloud } = syncConflict;
+    setSyncConflict(null);
+    setSyncStatus('syncing');
+    const chosen =
+      choice === 'merge' ? mergeWorkoutStates(local, cloud) : choice === 'cloud' ? cloud : local;
+    skipNextProfilePush.current = true;
+    setState(chosen);
+    try {
+      await syncFullWorkoutState(user.uid, chosen, { pruneRemovedLogs: choice !== 'merge' });
+      setCloudReady(true);
+      setSyncStatus('synced');
+      notify(
+        choice === 'merge'
+          ? 'Merged local and cloud progress.'
+          : choice === 'cloud'
+            ? 'Loaded cloud workout data.'
+            : 'Uploaded local workout data to cloud.'
+      );
+    } catch {
+      setSyncStatus('error');
+      notify('Could not sync right now — saved locally.');
+    }
+  };
+
+  const retrySync = async () => {
+    if (!user) return;
+    setSyncStatus('syncing');
+    try {
+      await syncFullWorkoutState(user.uid, stateRef.current);
+      setCloudReady(true);
+      setSyncStatus('synced');
+      notify('Synced to cloud.');
+    } catch {
+      setSyncStatus('error');
+      notify('Sync failed — still saved locally.');
+    }
+  };
 
   const handleSignIn = async () => {
     if (window.self !== window.top) {
@@ -115,142 +505,210 @@ export function App() {
     }
   };
 
-  useEffect(() => {
-    if (!toast) return;
-    const id = window.setTimeout(() => setToast(''), 3200);
-    return () => window.clearTimeout(id);
-  }, [toast]);
-
-  const activeSplitIdx = Math.min(state.activeSplitIndex, Math.max(0, state.workouts.length - 1));
-  const activeSplit = state.workouts[activeSplitIdx];
-
-  const handleIncrementSet = (exIdx: number) => {
-    setState((prev) => {
-      const split = prev.workouts[activeSplitIdx];
-      if (!split) return prev;
-      const ex = split.exercises[exIdx];
-      if (!ex) return prev;
-
-      const totalExp = prev.exp + EXP_PER_SET;
-      const levelUps = Math.floor(totalExp / EXP_PER_LEVEL);
-      const nextExp = totalExp % EXP_PER_LEVEL;
-      const nextLevel = prev.level + levelUps;
-
-      if (levelUps > 0) {
-        notify(`Level Up! Reached Level ${nextLevel}`);
-      }
-
-      const workouts = prev.workouts.map((w, wIdx) =>
-        wIdx !== activeSplitIdx
-          ? w
-          : {
-              ...w,
-              exercises: w.exercises.map((item, i) =>
-                i === exIdx ? { ...item, completedSets: item.completedSets + 1 } : item
-              ),
-            }
-      );
-
-      return {
-        ...prev,
-        level: nextLevel,
-        exp: nextExp,
-        workouts,
-      };
-    });
-
-    playChime(state.settings.soundEnabled);
-    if (state.settings.autoStartTimer) {
-      setTimerTrigger((k) => k + 1);
+  const handleSignOut = async (clearDeviceData: boolean) => {
+    setConfirmSignOutOpen(false);
+    pendingProfileSaveRef.current = false;
+    if (profileSaveTimerRef.current !== null) {
+      window.clearTimeout(profileSaveTimerRef.current);
+      profileSaveTimerRef.current = null;
+    }
+    await signOutUser();
+    setCloudReady(false);
+    if (clearDeviceData) {
+      const fresh = createDefaultState();
+      clearLocalState();
+      clearActiveSessionStorage();
+      setState(fresh);
+      setSessionStartedAt(null);
+      setSessionPrCount(0);
+      setSessionStartLevel(fresh.level);
+      notify('Signed out and cleared local data.');
+    } else {
+      notify('Signed out. Data remains saved on this device.');
     }
   };
 
-  const handleDecrementSet = (exIdx: number) => {
-    setState((prev) => {
-      const split = prev.workouts[activeSplitIdx];
-      if (!split) return prev;
-      const ex = split.exercises[exIdx];
-      if (!ex || ex.completedSets <= 0) return prev;
+  const activeSplitIdx = Math.min(state.activeSplitIndex, Math.max(0, state.workouts.length - 1));
+  const activeSplit = state.workouts[activeSplitIdx];
+  const activeSplitCompleted = activeSplit
+    ? activeSplit.exercises.reduce((acc, ex) => acc + ex.completedSets, 0)
+    : 0;
+  const activeSplitTarget = activeSplit
+    ? activeSplit.exercises.reduce((acc, ex) => acc + ex.sets, 0)
+    : 0;
+  const activeSplitDoneExercises = activeSplit
+    ? activeSplit.exercises.filter((ex) => ex.completedSets >= ex.sets).length
+    : 0;
+  const firstIncompleteIdx = activeSplit
+    ? activeSplit.exercises.findIndex((ex) => ex.completedSets < ex.sets)
+    : -1;
 
-      const workouts = prev.workouts.map((w, wIdx) =>
+  const setExerciseCompletedSets = (exIdx: number, nextCount: number, triggerRest = false) => {
+    const curr = stateRef.current;
+    const split = curr.workouts[activeSplitIdx];
+    const ex = split?.exercises[exIdx];
+    if (!split || !ex) return;
+
+    const clamped = Math.max(0, Math.min(100, Math.trunc(nextCount)));
+    const deltaSets = clamped - ex.completedSets;
+    if (deltaSets === 0) return;
+
+    const { level: nextLevel, exp: nextExp } = applyExpDelta(
+      curr.level,
+      curr.exp,
+      deltaSets * EXP_PER_SET
+    );
+    const leveledUp = nextLevel > curr.level;
+
+    setState((prev) => ({
+      ...prev,
+      level: nextLevel,
+      exp: nextExp,
+      workouts: prev.workouts.map((w, wIdx) =>
         wIdx !== activeSplitIdx
           ? w
           : {
               ...w,
               exercises: w.exercises.map((item, i) =>
-                i === exIdx ? { ...item, completedSets: item.completedSets - 1 } : item
+                i === exIdx ? { ...item, completedSets: clamped } : item
               ),
             }
-      );
+      ),
+    }));
 
-      return { ...prev, workouts };
-    });
-  };
-
-  const handleUpdatePr = (exIdx: number, newPr: number) => {
-    setState((prev) => {
-      const split = prev.workouts[activeSplitIdx];
-      if (!split) return prev;
-      const ex = split.exercises[exIdx];
-      if (!ex || ex.pr === newPr) return prev;
-
-      const previousKg = ex.pr;
-      const workouts = prev.workouts.map((w, wIdx) =>
-        wIdx !== activeSplitIdx
-          ? w
-          : {
-              ...w,
-              exercises: w.exercises.map((item, i) =>
-                i === exIdx ? { ...item, pr: newPr } : item
-              ),
-            }
-      );
-
-      const prLog =
-        newPr > previousKg
-          ? [
-              {
-                id: makeId('pr'),
-                exerciseName: ex.name,
-                weightKg: newPr,
-                previousKg,
-                recordedAt: new Date().toISOString(),
-              },
-              ...prev.prLog,
-            ].slice(0, 100)
-          : prev.prLog;
-
-      if (newPr > previousKg) {
-        notify(`New PR for ${ex.name}: ${newPr} KG!`);
+    if (deltaSets > 0) {
+      if (!sessionStartedAt) {
+        setSessionStartedAt(Date.now());
+        setSessionStartLevel(curr.level);
       }
-
-      return { ...prev, workouts, prLog };
-    });
+      triggerHaptic(18);
+      playChime(curr.settings.soundEnabled);
+      if (triggerRest && curr.settings.autoStartTimer) {
+        setTimerTrigger((prev) => ({
+          key: prev.key + 1,
+          seconds: ex.restSeconds,
+          label: ex.name,
+        }));
+      }
+      if (leveledUp) {
+        notify(`Level Up! Reached Level ${nextLevel}`);
+      }
+    }
   };
 
-  const handleCompleteSession = () => {
-    if (!activeSplit) return;
-    const totalCompleted = activeSplit.exercises.reduce((acc, ex) => acc + ex.completedSets, 0);
+  const handleUpdatePr = (exIdx: number, newPrKg: number) => {
+    const curr = stateRef.current;
+    const split = curr.workouts[activeSplitIdx];
+    const ex = split?.exercises[exIdx];
+    if (!split || !ex || ex.pr === newPrKg) return;
+
+    const previousKg = ex.pr;
+    const newEntry: PrMilestone | null =
+      newPrKg > previousKg
+        ? {
+            id: makeId('pr'),
+            exerciseName: ex.name,
+            weightKg: newPrKg,
+            previousKg,
+            recordedAt: new Date().toISOString(),
+          }
+        : null;
+
+    setState((prev) => ({
+      ...prev,
+      workouts: prev.workouts.map((w, wIdx) =>
+        wIdx !== activeSplitIdx
+          ? w
+          : {
+              ...w,
+              exercises: w.exercises.map((item, i) =>
+                i === exIdx ? { ...item, pr: newPrKg } : item
+              ),
+            }
+      ),
+      prLog: newEntry ? [newEntry, ...prev.prLog] : prev.prLog,
+    }));
+
+    if (newEntry) {
+      if (!sessionStartedAt && sessionPrCount === 0) {
+        setSessionStartLevel(curr.level);
+      }
+      setSessionPrCount((c) => c + 1);
+      triggerHaptic([16, 30, 16]);
+      notify(`New PR for ${ex.name}: ${formatWeightLabel(newPrKg, curr.settings.unit)}!`);
+      if (user && cloudReady) {
+        void savePrMilestone(user.uid, newEntry).catch(() => setSyncStatus('error'));
+      }
+    }
+  };
+
+  const handleUpdateWorkingWeight = (exIdx: number, weightKg: number) => {
+    setState((prev) => ({
+      ...prev,
+      workouts: prev.workouts.map((w, wIdx) =>
+        wIdx !== activeSplitIdx
+          ? w
+          : {
+              ...w,
+              exercises: w.exercises.map((item, i) =>
+                i === exIdx ? { ...item, workingWeight: weightKg } : item
+              ),
+            }
+      ),
+    }));
+  };
+
+  const handleUpdateExerciseDetails = (
+    exIdx: number,
+    patch: Partial<Pick<Exercise, 'restSeconds' | 'notes'>>
+  ) => {
+    setState((prev) => ({
+      ...prev,
+      workouts: prev.workouts.map((w, wIdx) =>
+        wIdx !== activeSplitIdx
+          ? w
+          : {
+              ...w,
+              exercises: w.exercises.map((item, i) =>
+                i === exIdx ? { ...item, ...patch } : item
+              ),
+            }
+      ),
+    }));
+  };
+
+  const logSession = () => {
+    const curr = stateRef.current;
+    const split = curr.workouts[activeSplitIdx];
+    if (!split) return;
+    const totalCompleted = split.exercises.reduce((acc, ex) => acc + ex.completedSets, 0);
     if (totalCompleted === 0) {
       notify('Complete at least 1 set before logging a session.');
       return;
     }
-    const totalTarget = activeSplit.exercises.reduce((acc, ex) => acc + ex.sets, 0);
+    const totalTarget = split.exercises.reduce((acc, ex) => acc + ex.sets, 0);
     const expEarned = totalCompleted * EXP_PER_SET;
+    const durationSeconds = sessionStartedAt
+      ? Math.max(1, Math.round((Date.now() - sessionStartedAt) / 1000))
+      : 0;
+    const entry: SessionLog = {
+      id: makeId('sess'),
+      splitName: split.name,
+      completedAt: new Date().toISOString(),
+      totalSetsCompleted: totalCompleted,
+      totalSetsTarget: totalTarget,
+      expEarned,
+      ...(durationSeconds > 0 ? { durationSeconds } : {}),
+      ...(sessionPrCount > 0 ? { prsHit: sessionPrCount } : {}),
+    };
+
+    const prevWorkouts = curr.workouts;
+    const nextSplitIndex =
+      curr.workouts.length > 1 ? (activeSplitIdx + 1) % curr.workouts.length : null;
 
     setState((prev) => ({
       ...prev,
-      history: [
-        {
-          id: makeId('sess'),
-          splitName: activeSplit.name,
-          completedAt: new Date().toISOString(),
-          totalSetsCompleted: totalCompleted,
-          totalSetsTarget: totalTarget,
-          expEarned,
-        },
-        ...prev.history,
-      ].slice(0, 100),
+      history: [entry, ...prev.history],
       workouts: prev.workouts.map((w, idx) =>
         idx !== activeSplitIdx
           ? w
@@ -261,10 +719,55 @@ export function App() {
       ),
     }));
 
-    notify(`Logged ${activeSplit.name} (${totalCompleted} sets)!`);
+    if (user && cloudReady) {
+      void saveSessionLog(user.uid, entry).catch(() => setSyncStatus('error'));
+    }
+
+    const leveledUpTo = curr.level > sessionStartLevel ? curr.level : null;
+    clearActiveSessionStorage();
+    setSessionSummary({
+      splitName: split.name,
+      totalSetsCompleted: totalCompleted,
+      totalSetsTarget: totalTarget,
+      expEarned,
+      durationSeconds,
+      prsHit: sessionPrCount,
+      leveledUpTo,
+      nextSplitIndex,
+      nextSplitName: nextSplitIndex !== null ? curr.workouts[nextSplitIndex]?.name ?? null : null,
+    });
+    setSessionStartedAt(null);
+    setSessionPrCount(0);
+    setSessionStartLevel(curr.level);
+
+    notify(`Logged ${split.name} (${totalCompleted} sets)`, () => {
+      setState((prev) => ({
+        ...prev,
+        history: prev.history.filter((h) => h.id !== entry.id),
+        workouts: prevWorkouts,
+      }));
+      if (user && cloudReady) {
+        void deleteSessionLog(user.uid, entry.id).catch(() => setSyncStatus('error'));
+      }
+      setSessionSummary(null);
+    });
+  };
+
+  const handleCompleteSessionClick = () => {
+    if (!activeSplit) return;
+    if (activeSplitCompleted === 0) {
+      notify('Complete at least 1 set before logging a session.');
+      return;
+    }
+    if (activeSplitCompleted < activeSplitTarget) {
+      setConfirmPartialLogOpen(true);
+      return;
+    }
+    logSession();
   };
 
   const handleNewCycle = () => {
+    const prevWorkouts = stateRef.current.workouts;
     setState((prev) => ({
       ...prev,
       workouts: prev.workouts.map((w) => ({
@@ -272,7 +775,13 @@ export function App() {
         exercises: w.exercises.map((ex) => ({ ...ex, completedSets: 0 })),
       })),
     }));
-    notify('Started new cycle — all sets reset.');
+    clearActiveSessionStorage();
+    setSessionStartedAt(null);
+    setSessionPrCount(0);
+    setSessionStartLevel(stateRef.current.level);
+    notify('Started new cycle — all sets reset.', () => {
+      setState((prev) => ({ ...prev, workouts: prevWorkouts }));
+    });
   };
 
   const handleUpdateWorkouts = (workouts: WorkoutSplit[], nextActiveIndex?: number) => {
@@ -288,14 +797,13 @@ export function App() {
   };
 
   const handleResetDefaults = () => {
+    const prevWorkouts = stateRef.current.workouts;
     setState((prev) => {
       const fresh = createDefaultState();
       const prMap = new Map<string, number>();
       for (const w of prev.workouts) {
         for (const ex of w.exercises) {
-          if (ex.pr > 0) {
-            prMap.set(ex.name.trim().toLowerCase(), ex.pr);
-          }
+          if (ex.pr > 0) prMap.set(ex.name.trim().toLowerCase(), ex.pr);
         }
       }
       const workouts = fresh.workouts.map((w) => ({
@@ -305,30 +813,172 @@ export function App() {
           pr: prMap.get(ex.name.trim().toLowerCase()) ?? 0,
         })),
       }));
-      return {
-        ...prev,
-        activeSplitIndex: 0,
-        workouts,
-      };
+      return { ...prev, activeSplitIndex: 0, workouts };
     });
-    notify('Splits reset to defaults (PRs preserved).');
+    notify('Splits reset to defaults (PRs preserved).', () => {
+      setState((prev) => ({ ...prev, workouts: prevWorkouts }));
+    });
+  };
+
+  const handleApplyTemplate = (key: keyof typeof STARTER_TEMPLATES) => {
+    const template = STARTER_TEMPLATES[key];
+    setState((prev) => ({
+      ...prev,
+      activeSplitIndex: 0,
+      workouts: template.workouts(),
+      settings: { ...prev.settings, onboardingDone: true },
+    }));
+    notify(`Loaded template: ${template.label}`);
   };
 
   const handleClearHistory = () => {
+    const prevHistory = stateRef.current.history;
+    const prevPrs = stateRef.current.prLog;
     setState((prev) => ({ ...prev, history: [], prLog: [] }));
-    notify('History cleared.');
+    if (user && cloudReady) {
+      void clearCloudLogs(user.uid).catch(() => setSyncStatus('error'));
+    }
+    notify('History cleared.', () => {
+      setState((prev) => ({ ...prev, history: prevHistory, prLog: prevPrs }));
+      if (user && cloudReady) {
+        void syncFullWorkoutState(user.uid, {
+          ...stateRef.current,
+          history: prevHistory,
+          prLog: prevPrs,
+        }).catch(() => setSyncStatus('error'));
+      }
+    });
+  };
+
+  const handleDeleteSession = (sessionId: string) => {
+    const removed = stateRef.current.history.find((h) => h.id === sessionId);
+    if (!removed) return;
+    setState((prev) => ({ ...prev, history: prev.history.filter((h) => h.id !== sessionId) }));
+    if (user && cloudReady) {
+      void deleteSessionLog(user.uid, sessionId).catch(() => setSyncStatus('error'));
+    }
+    notify(`Removed ${removed.splitName} log.`, () => {
+      setState((prev) => ({
+        ...prev,
+        history: [removed, ...prev.history].sort((a, b) =>
+          b.completedAt.localeCompare(a.completedAt)
+        ),
+      }));
+      if (user && cloudReady) {
+        void saveSessionLog(user.uid, removed).catch(() => setSyncStatus('error'));
+      }
+    });
+  };
+
+  const handleDeletePr = (prId: string) => {
+    const removed = stateRef.current.prLog.find((p) => p.id === prId);
+    if (!removed) return;
+    setState((prev) => ({ ...prev, prLog: prev.prLog.filter((p) => p.id !== prId) }));
+    if (user && cloudReady) {
+      void deletePrMilestone(user.uid, prId).catch(() => setSyncStatus('error'));
+    }
+    notify(`Removed ${removed.exerciseName} PR milestone.`, () => {
+      setState((prev) => ({
+        ...prev,
+        prLog: [removed, ...prev.prLog].sort((a, b) => b.recordedAt.localeCompare(a.recordedAt)),
+      }));
+      if (user && cloudReady) {
+        void savePrMilestone(user.uid, removed).catch(() => setSyncStatus('error'));
+      }
+    });
+  };
+
+  const handleRepeatSplit = (splitName: string) => {
+    const idx = state.workouts.findIndex(
+      (w) => w.name.trim().toLowerCase() === splitName.trim().toLowerCase()
+    );
+    if (idx >= 0) {
+      setState((prev) => ({ ...prev, activeSplitIndex: idx }));
+      setActiveTab('workout');
+      notify(`Switched to ${state.workouts[idx].name}`);
+    } else {
+      notify(`Split "${splitName}" no longer exists.`);
+    }
+  };
+
+  const handleWorkoutTabKeyDown = (e: KeyboardEvent, idx: number) => {
+    const count = state.workouts.length;
+    if (count === 0) return;
+    let next = -1;
+    if (e.key === 'ArrowRight') next = (idx + 1) % count;
+    else if (e.key === 'ArrowLeft') next = (idx - 1 + count) % count;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = count - 1;
+    if (next >= 0) {
+      e.preventDefault();
+      setState((prev) => ({ ...prev, activeSplitIndex: next }));
+      const btn = document.getElementById(`split-tab-${state.workouts[next].id}`);
+      btn?.focus();
+      btn?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
   };
 
   const expPercent = Math.min(100, Math.round((state.exp / EXP_PER_LEVEL) * 100));
+  const splitPercent =
+    activeSplitTarget > 0 ? Math.min(100, Math.round((activeSplitCompleted / activeSplitTarget) * 100)) : 0;
+  void elapsedTick;
+  const elapsedSeconds = sessionStartedAt
+    ? Math.max(0, Math.floor((Date.now() - sessionStartedAt) / 1000))
+    : 0;
+  const lastSplitSession = activeSplit
+    ? state.history
+        .filter((h) => h.splitName.trim().toLowerCase() === activeSplit.name.trim().toLowerCase())
+        .reduce<SessionLog | null>(
+          (latest, entry) => (!latest || entry.completedAt > latest.completedAt ? entry : latest),
+          null
+        )
+    : null;
+  const lastSessionWhen = lastSplitSession ? formatRelativeDay(lastSplitSession.completedAt) : '';
+  const lastSessionHint = lastSplitSession
+    ? `Last: ${lastSplitSession.totalSetsCompleted}/${lastSplitSession.totalSetsTarget} sets${lastSessionWhen ? ` · ${lastSessionWhen}` : ''}`
+    : '';
+  const syncLabel = !online
+    ? 'Offline (Saved Locally)'
+    : user
+      ? syncStatus === 'synced'
+        ? `Synced · ${user.email?.split('@')[0] ?? 'Cloud'}`
+        : syncStatus === 'syncing'
+          ? 'Syncing...'
+          : syncStatus === 'error'
+            ? 'Sync Error'
+            : 'Connecting...'
+      : 'Local Only';
 
   return (
     <div class="app-shell">
       <header class="app-header">
         <div class="header-top">
           <div class="brand">
-            <img src="./icon512_rounded.png" alt="" class="brand-logo" width="32" height="32" />
-            <h1>Workout Tracker</h1>
+            <img src="./icon512_rounded.png" alt="" class="brand-logo" width="30" height="30" />
+            <div class="brand-stack">
+              <h1>Workout Tracker</h1>
+              <div class="sync-inline">
+                <span class={`sync-dot sync-dot-${!online ? 'offline' : syncStatus}`} aria-hidden="true" />
+                <span class={`sync-pill sync-${!online ? 'error' : syncStatus}`}>{syncLabel}</span>
+                {online && user && syncStatus === 'error' && (
+                  <button type="button" class="link-btn" onClick={() => void retrySync()}>
+                    Retry
+                  </button>
+                )}
+                {showBrowserSignInLink && !user && (
+                  <a
+                    href={getStandaloneUrl()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="sync-link"
+                  >
+                    Open in Browser
+                  </a>
+                )}
+              </div>
+            </div>
           </div>
+
           <div class="header-actions">
             <button
               type="button"
@@ -342,46 +992,32 @@ export function App() {
               aria-pressed={state.settings.soundEnabled}
               aria-label={state.settings.soundEnabled ? 'Mute sound' : 'Enable sound'}
             >
-              {state.settings.soundEnabled ? 'Sound On' : 'Muted'}
+              {state.settings.soundEnabled ? 'Sound' : 'Muted'}
             </button>
             {user ? (
-              <button type="button" class="btn btn-sm btn-secondary" onClick={() => void signOutUser()}>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                onClick={() => setConfirmSignOutOpen(true)}
+              >
                 Sign Out
               </button>
             ) : (
-              <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleSignIn()}>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                onClick={() => void handleSignIn()}
+              >
                 Sign In
               </button>
             )}
           </div>
         </div>
 
-        <div class="sync-row">
-          <span class={`sync-pill sync-${syncStatus}`}>
-            {user
-              ? syncStatus === 'synced'
-                ? `Cloud Synced (${user.email ?? 'Signed in'})`
-                : syncStatus === 'syncing'
-                  ? 'Syncing...'
-                  : 'Sync Error (Saved Locally)'
-              : 'Local Only — Sign in to sync across devices'}
-          </span>
-          {showBrowserSignInLink && !user && (
-            <a
-              href={getStandaloneUrl()}
-              target="_blank"
-              rel="noopener noreferrer"
-              class="sync-link"
-            >
-              Open in Browser to Sign In
-            </a>
-          )}
-        </div>
-
         <div class="xp-bar-container" aria-label={`Level ${state.level}, ${state.exp} of ${EXP_PER_LEVEL} EXP`}>
           <div class="xp-meta">
-            <span class="xp-level">Level {state.level}</span>
-            <span class="xp-numbers">{state.exp} / {EXP_PER_LEVEL} EXP</span>
+            <span class="xp-level">Lv {state.level}</span>
+            <span class="xp-numbers">{state.exp}/{EXP_PER_LEVEL} EXP</span>
           </div>
           <div class="xp-track" aria-hidden="true">
             <div class="xp-fill" style={{ width: `${expPercent}%` }} />
@@ -396,6 +1032,9 @@ export function App() {
             onClick={() => setActiveTab('workout')}
           >
             Workout
+            {activeSplitTarget > 0 && activeSplitCompleted > 0 && (
+              <span class="nav-badge">{activeSplitCompleted}/{activeSplitTarget}</span>
+            )}
           </button>
           <button
             type="button"
@@ -412,6 +1051,9 @@ export function App() {
             onClick={() => setActiveTab('history')}
           >
             History
+            {state.history.length > 0 && (
+              <span class="nav-badge">{state.history.length}</span>
+            )}
           </button>
         </nav>
       </header>
@@ -419,51 +1061,170 @@ export function App() {
       <main class="app-main">
         {activeTab === 'workout' && (
           <>
-            <div class="split-tabs" role="tablist" aria-label="Workout splits">
-              {state.workouts.map((split, idx) => (
-                <button
-                  key={split.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={idx === activeSplitIdx}
-                  class={`chip ${idx === activeSplitIdx ? 'chip-active' : ''}`}
-                  onClick={() => setState((prev) => ({ ...prev, activeSplitIndex: idx }))}
-                >
-                  {split.name}
-                </button>
-              ))}
-            </div>
-
-            <RestTimer
-              defaultSeconds={state.settings.defaultRestSeconds}
-              triggerKey={timerTrigger}
-              autoStart={state.settings.autoStartTimer}
-              onFinished={() => playChime(state.settings.soundEnabled)}
-            />
-
-            {activeSplit && activeSplit.exercises.length > 0 ? (
-              <div class="exercise-list">
-                {activeSplit.exercises.map((ex, idx) => (
-                  <ExerciseCard
-                    key={ex.id}
-                    exercise={ex}
-                    onIncrementSet={() => handleIncrementSet(idx)}
-                    onDecrementSet={() => handleDecrementSet(idx)}
-                    onUpdatePr={(newPr) => handleUpdatePr(idx, newPr)}
-                  />
-                ))}
-              </div>
-            ) : (
-              <p class="empty-state">
-                No exercises in this split yet. Switch to the <strong>Editor</strong> tab to add exercises.
-              </p>
+            {!state.settings.onboardingDone && state.history.length === 0 && (
+              <section class="panel onboarding-card" aria-labelledby="onboarding-heading">
+                <div class="panel-header-row">
+                  <h2 id="onboarding-heading" class="panel-title">Choose a starter split</h2>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    onClick={() =>
+                      handleUpdateSettings({ ...state.settings, onboardingDone: true })
+                    }
+                  >
+                    Dismiss
+                  </button>
+                </div>
+                <div class="template-grid">
+                  {(Object.keys(STARTER_TEMPLATES) as Array<keyof typeof STARTER_TEMPLATES>).map(
+                    (key) => (
+                      <button
+                        key={key}
+                        type="button"
+                        class="template-btn"
+                        onClick={() => handleApplyTemplate(key)}
+                      >
+                        <strong>{STARTER_TEMPLATES[key].label}</strong>
+                        <span>{STARTER_TEMPLATES[key].description}</span>
+                      </button>
+                    )
+                  )}
+                </div>
+              </section>
             )}
 
+            <div class="split-tabs scroller-fade" role="tablist" aria-label="Workout splits">
+              {state.workouts.map((split, idx) => {
+                const done = split.exercises.reduce((a, ex) => a + ex.completedSets, 0);
+                const target = split.exercises.reduce((a, ex) => a + ex.sets, 0);
+                return (
+                  <button
+                    key={split.id}
+                    id={`split-tab-${split.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={idx === activeSplitIdx}
+                    tabIndex={idx === activeSplitIdx ? 0 : -1}
+                    class={`chip ${idx === activeSplitIdx ? 'chip-active' : ''}`}
+                    onClick={(e) => {
+                      setState((prev) => ({ ...prev, activeSplitIndex: idx }));
+                      (e.currentTarget as HTMLButtonElement).scrollIntoView({
+                        block: 'nearest',
+                        inline: 'nearest',
+                      });
+                    }}
+                    onKeyDown={(e) => handleWorkoutTabKeyDown(e, idx)}
+                  >
+                    {split.name}
+                    {done > 0 && target > 0 && (
+                      <span class="chip-count">{done}/{target}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeSplit && activeSplitTarget > 0 && (
+              <div class="session-progress-card">
+                <div class="session-progress-top">
+                  <span class="session-progress-text">
+                    <strong>{activeSplitCompleted}/{activeSplitTarget}</strong> sets · {activeSplitDoneExercises}/{activeSplit.exercises.length} exercises
+                    {elapsedSeconds > 0 ? ` · ${formatDuration(elapsedSeconds)}` : ''}
+                  </span>
+                  {activeSplitDoneExercises > 0 && (
+                    <button
+                      type="button"
+                      class="link-btn"
+                      onClick={() =>
+                        handleUpdateSettings({
+                          ...state.settings,
+                          collapseCompleted: !state.settings.collapseCompleted,
+                        })
+                      }
+                    >
+                      {state.settings.collapseCompleted ? 'Expand done' : 'Collapse done'}
+                    </button>
+                  )}
+                </div>
+                {lastSessionHint && <span class="log-meta">{lastSessionHint}</span>}
+                <div class="xp-track" aria-hidden="true">
+                  <div class="xp-fill" style={{ width: `${splitPercent}%` }} />
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
+        <RestTimer
+          defaultSeconds={state.settings.defaultRestSeconds}
+          triggerKey={timerTrigger.key}
+          triggerSeconds={timerTrigger.seconds}
+          triggerLabel={timerTrigger.label}
+          autoStart={state.settings.autoStartTimer}
+          hidden={activeTab !== 'workout'}
+          onFinished={() => {
+            triggerHaptic([120, 80, 120]);
+            playChime(state.settings.soundEnabled);
+          }}
+        />
+
+        {activeTab === 'workout' && (
+          <>
+            <div
+              role="tabpanel"
+              aria-labelledby={activeSplit ? `split-tab-${activeSplit.id}` : undefined}
+            >
+              {activeSplit && activeSplit.exercises.length > 0 ? (
+                <div class="exercise-list">
+                  {activeSplit.exercises.map((ex, idx) => (
+                    <ExerciseCard
+                      key={ex.id}
+                      exercise={ex}
+                      unit={state.settings.unit}
+                      weightStep={state.settings.weightStep}
+                      isNextUp={idx === firstIncompleteIdx && activeSplitCompleted > 0}
+                      collapseWhenDone={state.settings.collapseCompleted}
+                      onIncrementSet={() =>
+                        setExerciseCompletedSets(idx, ex.completedSets + 1, true)
+                      }
+                      onDecrementSet={() =>
+                        setExerciseCompletedSets(idx, ex.completedSets - 1, false)
+                      }
+                      onSetCompletedCount={(count) =>
+                        setExerciseCompletedSets(idx, count, count > ex.completedSets)
+                      }
+                      onUpdatePr={(newPr) => handleUpdatePr(idx, newPr)}
+                      onUpdateWorkingWeight={(kg) => handleUpdateWorkingWeight(idx, kg)}
+                      onUpdateDetails={(patch) => handleUpdateExerciseDetails(idx, patch)}
+                      onStartRest={(seconds, label) => {
+                        setTimerTrigger((prev) => ({ key: prev.key + 1, seconds, label }));
+                      }}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <p class="empty-state">
+                  No exercises in this split yet. Switch to the <strong>Editor</strong> tab to add exercises.
+                </p>
+              )}
+            </div>
+
             <div class="session-footer">
-              <button type="button" class="btn btn-primary btn-block" onClick={handleCompleteSession}>
-                Complete &amp; Log Session
+              <button
+                type="button"
+                class="btn btn-primary btn-block"
+                disabled={activeSplitCompleted === 0}
+                onClick={handleCompleteSessionClick}
+              >
+                {activeSplit && activeSplitCompleted > 0
+                  ? `Complete ${activeSplit.name} (${activeSplitCompleted}/${activeSplitTarget} sets)`
+                  : 'Complete & Log Session'}
               </button>
-              <button type="button" class="btn btn-secondary btn-block" onClick={handleNewCycle}>
+              <button
+                type="button"
+                class="btn btn-danger-soft btn-block"
+                onClick={() => setConfirmNewCycleOpen(true)}
+              >
                 Reset All Sets (New Cycle)
               </button>
             </div>
@@ -475,7 +1236,14 @@ export function App() {
             state={state}
             onUpdateWorkouts={handleUpdateWorkouts}
             onUpdateSettings={handleUpdateSettings}
-            onImportState={(next) => setState(next)}
+            onImportState={(next) => {
+              setState(next);
+              if (user && cloudReady) {
+                void syncFullWorkoutState(user.uid, next, { pruneRemovedLogs: true }).catch(() =>
+                  setSyncStatus('error')
+                );
+              }
+            }}
             onResetDefaults={handleResetDefaults}
             onNotify={notify}
           />
@@ -485,16 +1253,212 @@ export function App() {
           <HistoryView
             history={state.history}
             prLog={state.prLog}
+            unit={state.settings.unit}
             onClearHistory={handleClearHistory}
+            onDeleteSession={handleDeleteSession}
+            onDeletePr={handleDeletePr}
+            onRepeatSplit={handleRepeatSplit}
           />
         )}
       </main>
 
-      {toast && (
-        <div class="toast" role="status" aria-live="polite">
-          {toast}
+      <div class="toast-region" role="status" aria-live="polite" aria-atomic="true">
+        {toast && (
+          <div class="toast">
+            <span class="toast-msg">{toast.message}</span>
+            {toast.undo && (
+              <button
+                type="button"
+                class="toast-undo-btn"
+                onClick={() => {
+                  const fn = toast.undo;
+                  dismissToast();
+                  fn?.();
+                }}
+              >
+                Undo
+              </button>
+            )}
+            <button
+              type="button"
+              class="toast-close-btn"
+              aria-label="Dismiss notification"
+              onClick={dismissToast}
+            >
+              ✕
+            </button>
+          </div>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={confirmNewCycleOpen}
+        title="Reset all sets across every split?"
+        message="This resets completed sets to 0 across all splits without logging a session. Your PRs, EXP, and History are kept. You can undo right after."
+        confirmLabel="Reset All Sets"
+        destructive
+        onConfirm={() => {
+          setConfirmNewCycleOpen(false);
+          handleNewCycle();
+        }}
+        onCancel={() => setConfirmNewCycleOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmPartialLogOpen}
+        title="Log partial session?"
+        message={`You completed ${activeSplitCompleted} of ${activeSplitTarget} target sets in ${activeSplit?.name ?? 'this split'}. Log it anyway?`}
+        confirmLabel="Log Session"
+        onConfirm={() => {
+          setConfirmPartialLogOpen(false);
+          logSession();
+        }}
+        onCancel={() => setConfirmPartialLogOpen(false)}
+      />
+
+      <ModalDialog
+        open={confirmSignOutOpen}
+        title="Sign out?"
+        onClose={() => setConfirmSignOutOpen(false)}
+      >
+        <p class="dialog-message">
+          Choose whether to keep your synced workouts on this device or clear them (recommended on shared devices).
+        </p>
+        <div class="dialog-stack-actions">
+          <button
+            type="button"
+            class="btn btn-primary btn-block"
+            onClick={() => void handleSignOut(false)}
+          >
+            Sign Out (Keep Local Copy)
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger-soft btn-block"
+            onClick={() => void handleSignOut(true)}
+          >
+            Sign Out &amp; Clear Device Data
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-block"
+            onClick={() => setConfirmSignOutOpen(false)}
+          >
+            Cancel
+          </button>
         </div>
-      )}
+      </ModalDialog>
+
+      <ModalDialog
+        open={syncConflict !== null}
+        title="Local & cloud data differ"
+        onClose={() => {
+          if (syncConflict) void resolveConflict('merge');
+        }}
+      >
+        {syncConflict && (
+          <>
+            <p class="dialog-message">
+              Both this device and your Google account have workout progress. How should we sync?
+            </p>
+            <div class="conflict-summary">
+              <div>
+                <strong>This device:</strong> Lv {syncConflict.local.level} · {syncConflict.local.history.length} sessions · {syncConflict.local.prLog.length} PRs
+              </div>
+              <div>
+                <strong>Cloud:</strong> Lv {syncConflict.cloud.level} · {syncConflict.cloud.history.length} sessions · {syncConflict.cloud.prLog.length} PRs
+              </div>
+            </div>
+            <div class="dialog-stack-actions">
+              <button
+                type="button"
+                class="btn btn-primary btn-block"
+                onClick={() => void resolveConflict('merge')}
+              >
+                Merge Both (Recommended)
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-block"
+                onClick={() => void resolveConflict('cloud')}
+              >
+                Use Cloud Data
+              </button>
+              <button
+                type="button"
+                class="btn btn-danger-soft btn-block"
+                onClick={() => void resolveConflict('local')}
+              >
+                Keep Local &amp; Replace Cloud
+              </button>
+            </div>
+          </>
+        )}
+      </ModalDialog>
+
+      <ModalDialog
+        open={sessionSummary !== null}
+        title="Session logged!"
+        onClose={() => setSessionSummary(null)}
+      >
+        {sessionSummary && (
+          <>
+            {sessionSummary.leveledUpTo !== null && (
+              <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '0.75rem' }}>
+                <span class="badge badge-pr">
+                  Level Up! Lv {sessionSummary.leveledUpTo}!
+                </span>
+              </div>
+            )}
+            <div class="summary-grid">
+              <div class="stat-card">
+                <span class="stat-value">
+                  {sessionSummary.totalSetsCompleted}/{sessionSummary.totalSetsTarget}
+                </span>
+                <span class="stat-label">Sets</span>
+              </div>
+              <div class="stat-card">
+                <span class="stat-value">+{sessionSummary.expEarned}</span>
+                <span class="stat-label">EXP</span>
+              </div>
+              <div class="stat-card">
+                <span class="stat-value">
+                  {sessionSummary.durationSeconds > 0
+                    ? formatDuration(sessionSummary.durationSeconds)
+                    : '—'}
+                </span>
+                <span class="stat-label">Duration</span>
+              </div>
+              <div class="stat-card">
+                <span class="stat-value">{sessionSummary.prsHit}</span>
+                <span class="stat-label">New PRs</span>
+              </div>
+            </div>
+            <div class="dialog-stack-actions">
+              {sessionSummary.nextSplitIndex !== null && sessionSummary.nextSplitName && (
+                <button
+                  type="button"
+                  class="btn btn-primary btn-block"
+                  onClick={() => {
+                    const nextIdx = sessionSummary.nextSplitIndex!;
+                    setState((prev) => ({ ...prev, activeSplitIndex: nextIdx }));
+                    setSessionSummary(null);
+                  }}
+                >
+                  Next Up: {sessionSummary.nextSplitName}
+                </button>
+              )}
+              <button
+                type="button"
+                class="btn btn-secondary btn-block"
+                onClick={() => setSessionSummary(null)}
+              >
+                Done
+              </button>
+            </div>
+          </>
+        )}
+      </ModalDialog>
     </div>
   );
 }

@@ -1,3 +1,7 @@
+export type ExerciseMode = 'reps' | 'time';
+export type ThemePreference = 'system' | 'light' | 'dark';
+export type WeightUnit = 'kg' | 'lb';
+
 export interface Exercise {
   id: string;
   name: string;
@@ -7,6 +11,10 @@ export interface Exercise {
   pr: number;
   iconId: string;
   iconAlt?: string;
+  mode?: ExerciseMode;
+  workingWeight?: number;
+  restSeconds?: number;
+  notes?: string;
 }
 
 export interface WorkoutSplit {
@@ -22,6 +30,8 @@ export interface SessionLog {
   totalSetsCompleted: number;
   totalSetsTarget: number;
   expEarned: number;
+  durationSeconds?: number;
+  prsHit?: number;
 }
 
 export interface PrMilestone {
@@ -36,10 +46,16 @@ export interface AppSettings {
   soundEnabled: boolean;
   autoStartTimer: boolean;
   defaultRestSeconds: number;
+  theme: ThemePreference;
+  unit: WeightUnit;
+  weightStep: number;
+  keepAwake: boolean;
+  collapseCompleted: boolean;
+  onboardingDone: boolean;
 }
 
 export interface WorkoutAppState {
-  version: 2;
+  schemaVersion: 3;
   level: number;
   exp: number;
   activeSplitIndex: number;
@@ -47,4 +63,21 @@ export interface WorkoutAppState {
   history: SessionLog[];
   prLog: PrMilestone[];
   settings: AppSettings;
+}
+
+export interface SessionSummaryData {
+  splitName: string;
+  totalSetsCompleted: number;
+  totalSetsTarget: number;
+  expEarned: number;
+  durationSeconds: number;
+  prsHit: number;
+  leveledUpTo: number | null;
+  nextSplitIndex: number | null;
+  nextSplitName: string | null;
+}
+
+export interface SyncConflictData {
+  local: WorkoutAppState;
+  cloud: WorkoutAppState;
 }

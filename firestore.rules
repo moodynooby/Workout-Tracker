@@ -1,28 +1,73 @@
 rules_version = '2';
 
-// Assumed Data Model:
-// Collection users (ID: {userId}) -> UserWorkoutState:
-//   uid: string (required, immutable, == request.auth.uid, size <= 128)
-//   version: int (required, == 2)
-//   level: int (required, >= 1, <= 10000)
-//   exp: int (required, >= 0, < 100)
-//   activeSplitIndex: int (required, >= 0, < 30)
-//   workouts: list (required, size <= 30)
-//   history: list (required, size <= 100)
-//   prLog: list (required, size <= 100)
-//   settings: map (required, keys only ['soundEnabled', 'autoStartTimer', 'defaultRestSeconds'])
-//   updatedAt: string (required, size <= 64)
+// ===============================================================
+// Assumed Data Model (Schema v3 - Clean Slate)
+// ===============================================================
 //
-// Access Matrix:
-// Collection users/{userId}:
-//   get: owner (request.auth.uid == userId)
-//   list: denied
-//   create: owner (uid == userId && uid == request.auth.uid && isValidWorkoutState)
-//   update: owner (uid immutable && isValidWorkoutState)
-//   delete: owner (request.auth.uid == userId)
+// Collection: users
+// Document ID: {userId} (must match Firebase Auth UID)
+// Fields:
+//   - uid: string (required, immutable, size 1..128, == request.auth.uid && == userId on create)
+//   - schemaVersion: int (required, == 3)
+//   - level: int (required, >= 1, <= 10000)
+//   - exp: int (required, >= 0, < 100)
+//   - activeSplitIndex: int (required, >= 0, < 50)
+//   - workouts: list (required, size <= 50)
+//   - settings: map (required, exact keys below)
+//       - soundEnabled: bool (required)
+//       - autoStartTimer: bool (required)
+//       - defaultRestSeconds: int (required, >= 15, <= 600)
+//       - theme: string (required, in ['system', 'light', 'dark'])
+//       - unit: string (required, in ['kg', 'lb'])
+//       - weightStep: number (required, in [1.25, 2.5, 5])
+//       - keepAwake: bool (required)
+//       - collapseCompleted: bool (required)
+//       - onboardingDone: bool (required)
+//   - updatedAt: string (required, size 1..64)
+//
+// Subcollection: users/{userId}/history
+// Document ID: {sessionId}
+// Fields:
+//   - id: string (required, immutable, == sessionId, size 1..128)
+//   - uid: string (required, immutable, size 1..128, == request.auth.uid && == userId on create)
+//   - splitName: string (required, size 1..120)
+//   - completedAt: string (required, size 1..64)
+//   - totalSetsCompleted: int (required, >= 0, <= 500)
+//   - totalSetsTarget: int (required, >= 0, <= 500)
+//   - expEarned: int (required, >= 0, <= 5000)
+//   - durationSeconds: int (optional, >= 0, <= 86400)
+//   - prsHit: int (optional, >= 0, <= 100)
+//
+// Subcollection: users/{userId}/prLog
+// Document ID: {prId}
+// Fields:
+//   - id: string (required, immutable, == prId, size 1..128)
+//   - uid: string (required, immutable, size 1..128, == request.auth.uid && == userId on create)
+//   - exerciseName: string (required, size 1..120)
+//   - weightKg: number (required, >= 0, <= 2000)
+//   - previousKg: number (required, >= 0, <= 2000)
+//   - recordedAt: string (required, size 1..64)
+//
+// ===============================================================
+// Access Matrix
+// ===============================================================
+// - users/{userId}:
+//     get: owner only
+//     list: denied
+//     create/update/delete: owner only (validated)
+// - users/{userId}/history/{sessionId}:
+//     read (get, list), create, update, delete: owner only (validated)
+// - users/{userId}/prLog/{prId}:
+//     read (get, list), create, update, delete: owner only (validated)
+// - All other paths: denied
+// ===============================================================
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
     function isAuthenticated() {
       return request.auth != null;
     }
@@ -43,31 +88,65 @@ service cloud.firestore {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
     }
 
+    function isValidString(value, minLen, maxLen) {
+      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // ===============================================================
+    // Domain Validators (enforced on both create and update)
+    // ===============================================================
+
     function isValidSettings(s) {
+      let keys = [
+        'soundEnabled',
+        'autoStartTimer',
+        'defaultRestSeconds',
+        'theme',
+        'unit',
+        'weightStep',
+        'keepAwake',
+        'collapseCompleted',
+        'onboardingDone'
+      ];
       return s is map
-        && s.keys().hasAll(['soundEnabled', 'autoStartTimer', 'defaultRestSeconds'])
-        && s.keys().hasOnly(['soundEnabled', 'autoStartTimer', 'defaultRestSeconds'])
+        && s.keys().hasAll(keys)
+        && s.keys().hasOnly(keys)
         && s.soundEnabled is bool
         && s.autoStartTimer is bool
         && s.defaultRestSeconds is int
         && s.defaultRestSeconds >= 15
-        && s.defaultRestSeconds <= 600;
+        && s.defaultRestSeconds <= 600
+        && s.theme is string
+        && s.theme in ['system', 'light', 'dark']
+        && s.unit is string
+        && s.unit in ['kg', 'lb']
+        && s.weightStep is number
+        && (s.weightStep == 1.25 || s.weightStep == 2.5 || s.weightStep == 5)
+        && s.keepAwake is bool
+        && s.collapseCompleted is bool
+        && s.onboardingDone is bool;
     }
 
-    function isValidWorkoutState(data) {
-      return hasRequiredFields([
-          'uid', 'version', 'level', 'exp', 'activeSplitIndex',
-          'workouts', 'history', 'prLog', 'settings', 'updatedAt'
-        ])
-        && hasOnlyAllowedFields([
-          'uid', 'version', 'level', 'exp', 'activeSplitIndex',
-          'workouts', 'history', 'prLog', 'settings', 'updatedAt'
-        ])
-        && data.uid is string
-        && data.uid.size() > 0
-        && data.uid.size() <= 128
-        && data.version is int
-        && data.version == 2
+    function isValidUserProfile(data) {
+      let keys = [
+        'uid',
+        'schemaVersion',
+        'level',
+        'exp',
+        'activeSplitIndex',
+        'workouts',
+        'settings',
+        'updatedAt'
+      ];
+      return hasRequiredFields(keys)
+        && hasOnlyAllowedFields(keys)
+        && isValidString(data.uid, 1, 128)
+        && data.schemaVersion is int
+        && data.schemaVersion == 3
         && data.level is int
         && data.level >= 1
         && data.level <= 10000
@@ -76,18 +155,86 @@ service cloud.firestore {
         && data.exp < 100
         && data.activeSplitIndex is int
         && data.activeSplitIndex >= 0
-        && data.activeSplitIndex < 30
-        && data.workouts is list
-        && data.workouts.size() <= 30
-        && data.history is list
-        && data.history.size() <= 100
-        && data.prLog is list
-        && data.prLog.size() <= 100
+        && data.activeSplitIndex < 50
+        && isValidList(data.workouts, 50)
         && isValidSettings(data.settings)
-        && data.updatedAt is string
-        && data.updatedAt.size() > 0
-        && data.updatedAt.size() <= 64;
+        && isValidString(data.updatedAt, 1, 64);
     }
+
+    function isValidSessionLog(data, sessionId) {
+      let requiredKeys = [
+        'id',
+        'uid',
+        'splitName',
+        'completedAt',
+        'totalSetsCompleted',
+        'totalSetsTarget',
+        'expEarned'
+      ];
+      let allowedKeys = [
+        'id',
+        'uid',
+        'splitName',
+        'completedAt',
+        'totalSetsCompleted',
+        'totalSetsTarget',
+        'expEarned',
+        'durationSeconds',
+        'prsHit'
+      ];
+      return hasRequiredFields(requiredKeys)
+        && hasOnlyAllowedFields(allowedKeys)
+        && isValidString(data.id, 1, 128)
+        && data.id == sessionId
+        && isValidString(data.uid, 1, 128)
+        && isValidString(data.splitName, 1, 120)
+        && isValidString(data.completedAt, 1, 64)
+        && data.totalSetsCompleted is int
+        && data.totalSetsCompleted >= 0
+        && data.totalSetsCompleted <= 500
+        && data.totalSetsTarget is int
+        && data.totalSetsTarget >= 0
+        && data.totalSetsTarget <= 500
+        && data.expEarned is int
+        && data.expEarned >= 0
+        && data.expEarned <= 5000
+        && (!('durationSeconds' in data)
+            || (data.durationSeconds is int
+                && data.durationSeconds >= 0
+                && data.durationSeconds <= 86400))
+        && (!('prsHit' in data)
+            || (data.prsHit is int
+                && data.prsHit >= 0
+                && data.prsHit <= 100));
+    }
+
+    function isValidPrMilestone(data, prId) {
+      let keys = [
+        'id',
+        'uid',
+        'exerciseName',
+        'weightKg',
+        'previousKg',
+        'recordedAt'
+      ];
+      return hasRequiredFields(keys)
+        && hasOnlyAllowedFields(keys)
+        && isValidString(data.id, 1, 128)
+        && data.id == prId
+        && isValidString(data.uid, 1, 128)
+        && isValidString(data.exerciseName, 1, 120)
+        && data.weightKg is number
+        && data.weightKg >= 0
+        && data.weightKg <= 2000
+        && data.previousKg is number
+        && data.previousKg >= 0
+        && data.previousKg <= 2000
+        && isValidString(data.recordedAt, 1, 64);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
 
     match /users/{userId} {
       allow get: if isOwner(userId);
@@ -95,11 +242,40 @@ service cloud.firestore {
       allow create: if isOwner(userId)
         && request.resource.data.uid == userId
         && request.resource.data.uid == request.auth.uid
-        && isValidWorkoutState(request.resource.data);
+        && isValidUserProfile(request.resource.data);
       allow update: if isOwner(userId)
         && areImmutableFieldsUnchanged(['uid'])
-        && isValidWorkoutState(request.resource.data);
+        && isValidUserProfile(request.resource.data);
       allow delete: if isOwner(userId);
+
+      match /history/{sessionId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId)
+          && request.resource.data.uid == userId
+          && request.resource.data.uid == request.auth.uid
+          && isValidSessionLog(request.resource.data, sessionId);
+        allow update: if isOwner(userId)
+          && areImmutableFieldsUnchanged(['id', 'uid'])
+          && isValidSessionLog(request.resource.data, sessionId);
+        allow delete: if isOwner(userId);
+      }
+
+      match /prLog/{prId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId)
+          && request.resource.data.uid == userId
+          && request.resource.data.uid == request.auth.uid
+          && isValidPrMilestone(request.resource.data, prId);
+        allow update: if isOwner(userId)
+          && areImmutableFieldsUnchanged(['id', 'uid'])
+          && isValidPrMilestone(request.resource.data, prId);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Default deny all other documents
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

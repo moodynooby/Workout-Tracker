@@ -1,8 +1,8 @@
 {
   "entities": {
-    "UserWorkoutState": {
-      "title": "User Workout State",
-      "description": "Per-user workout splits, EXP/level, session history, PR log, and preferences",
+    "UserWorkoutProfile": {
+      "title": "User Workout Profile",
+      "description": "Per-user workout splits, EXP/level, active split, and synced preferences (schema v3)",
       "type": "object",
       "properties": {
         "uid": {
@@ -10,13 +10,13 @@
           "description": "Owner Firebase Auth UID",
           "maxLength": 128
         },
-        "version": {
+        "schemaVersion": {
           "type": "number",
-          "description": "Schema version (2)"
+          "description": "Schema version (3)"
         },
         "level": {
           "type": "number",
-          "description": "Current user level (>= 1)"
+          "description": "Current user level (1-10000)"
         },
         "exp": {
           "type": "number",
@@ -24,23 +24,15 @@
         },
         "activeSplitIndex": {
           "type": "number",
-          "description": "Selected workout split index (>= 0)"
+          "description": "Selected workout split index (0-49)"
         },
         "workouts": {
           "type": "array",
-          "description": "Workout splits and exercises (max 30 splits)"
-        },
-        "history": {
-          "type": "array",
-          "description": "Completed workout session logs (max 100 entries)"
-        },
-        "prLog": {
-          "type": "array",
-          "description": "Personal record milestones (max 100 entries)"
+          "description": "Workout splits and exercises (max 50 splits)"
         },
         "settings": {
           "type": "object",
-          "description": "App preferences (soundEnabled, autoStartTimer, defaultRestSeconds)"
+          "description": "Synced app preferences (soundEnabled, autoStartTimer, defaultRestSeconds, theme, unit, weightStep, keepAwake, collapseCompleted, onboardingDone)"
         },
         "updatedAt": {
           "type": "string",
@@ -50,22 +42,74 @@
       },
       "required": [
         "uid",
-        "version",
+        "schemaVersion",
         "level",
         "exp",
         "activeSplitIndex",
         "workouts",
-        "history",
-        "prLog",
         "settings",
         "updatedAt"
+      ]
+    },
+    "SessionLog": {
+      "title": "Workout Session Log",
+      "description": "Individual completed workout session stored in users/{userId}/history/{sessionId}",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "splitName": { "type": "string", "maxLength": 120 },
+        "completedAt": { "type": "string", "maxLength": 64 },
+        "totalSetsCompleted": { "type": "number" },
+        "totalSetsTarget": { "type": "number" },
+        "expEarned": { "type": "number" },
+        "durationSeconds": { "type": "number" },
+        "prsHit": { "type": "number" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "splitName",
+        "completedAt",
+        "totalSetsCompleted",
+        "totalSetsTarget",
+        "expEarned"
+      ]
+    },
+    "PrMilestone": {
+      "title": "PR Milestone",
+      "description": "Individual personal record update stored in users/{userId}/prLog/{prId}",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "exerciseName": { "type": "string", "maxLength": 120 },
+        "weightKg": { "type": "number" },
+        "previousKg": { "type": "number" },
+        "recordedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": [
+        "id",
+        "uid",
+        "exerciseName",
+        "weightKg",
+        "previousKg",
+        "recordedAt"
       ]
     }
   },
   "firestore": {
     "/users/{userId}": {
-      "schema": "UserWorkoutState",
-      "description": "Private workout state document owned by {userId}"
+      "schema": "UserWorkoutProfile",
+      "description": "Private workout profile and splits owned by {userId}"
+    },
+    "/users/{userId}/history/{sessionId}": {
+      "schema": "SessionLog",
+      "description": "Unlimited completed workout session logs owned by {userId}"
+    },
+    "/users/{userId}/prLog/{prId}": {
+      "schema": "PrMilestone",
+      "description": "Unlimited personal record milestones owned by {userId}"
     }
   }
 }
