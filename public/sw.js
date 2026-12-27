@@ -1,76 +1,95 @@
-const CACHE_NAME = 'workout-tracker-v5';
-const STATIC_ASSETS = [
+const APP_CACHE = 'workout-tracker-shell-v6';
+const DATA_3D_CACHE = 'workout-tracker-3d-v1';
+
+const PRECACHE_URLS = [
   './',
   './index.html',
   './manifest.json',
   './icon512_rounded.png',
   './icon512_maskable.png',
   './clang_and_wobble.oga',
-  './icons/chest_1.png',
-  './icons/cable_1.png',
-  './icons/cable_2.png',
-  './icons/cable_3.png',
-  './icons/cable_4.png',
-  './icons/hand.png',
-  './icons/leg_1.png',
-  './icons/leg_2.png',
-  './icons/cardio_1.png',
-  './icons/cardio_2.png',
+  './3d-data/catalog.json',
+  './3d-data/skins/male.jpg',
+  './3d-data/skins/female.jpg',
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => {})
+    caches
+      .open(APP_CACHE)
+      .then((cache) => cache.addAll(PRECACHE_URLS))
+      .catch(() => {})
+      .then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key !== APP_CACHE && key !== DATA_3D_CACHE)
+            .map((key) => caches.delete(key))
+        )
       )
-    )
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
+
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Network-first for HTML navigation so updates land cleanly
-  if (request.mode === 'navigate') {
+  // Cache-first for 3D binary assets, skins, rigs, and equipment
+  if (url.pathname.includes('/3d-data/')) {
     event.respondWith(
-      fetch(request)
-        .then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-          }
-          return res;
-        })
-        .catch(() => caches.match(request).then((cached) => cached || caches.match('./index.html')))
+      caches.open(DATA_3D_CACHE).then(async (cache) => {
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        const response = await fetch(request);
+        if (response.ok && !(response.headers.get('content-type') ?? '').includes('text/html')) {
+          cache.put(request, response.clone());
+        }
+        return response;
+      })
     );
     return;
   }
 
-  // Cache-first with background refresh for static assets
-  event.respondWith(
-    caches.match(request).then((cached) => {
-      const networkFetch = fetch(request)
-        .then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+  // Navigation & app shell: network-first with cache fallback for offline reloads
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response.ok) {
+            const copy = response.clone();
+            caches.open(APP_CACHE).then((cache) => cache.put('./index.html', copy));
           }
-          return res;
+          return response;
         })
-        .catch(() => cached);
-      return cached || networkFetch;
+        .catch(() => caches.match('./index.html').then((r) => r || caches.match('./')))
+    );
+    return;
+  }
+
+  // Static assets (JS, CSS, audio): stale-while-revalidate
+  event.respondWith(
+    caches.open(APP_CACHE).then(async (cache) => {
+      const cached = await cache.match(request);
+      const networkPromise = fetch(request)
+        .then((response) => {
+          if (response.ok) {
+            cache.put(request, response.clone());
+          }
+          return response;
+        })
+        .catch(() => null);
+      return cached || (await networkPromise) || new Response('Offline', { status: 503 });
     })
   );
 });

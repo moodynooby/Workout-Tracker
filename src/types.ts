@@ -9,8 +9,9 @@ export interface Exercise {
   reps: number;
   completedSets: number;
   pr: number;
-  iconId: string;
+  iconId?: string;
   iconAlt?: string;
+  exercise3dId?: string;
   mode?: ExerciseMode;
   workingWeight?: number;
   restSeconds?: number;

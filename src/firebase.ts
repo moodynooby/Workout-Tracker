@@ -143,9 +143,10 @@ function toProfilePayload(uid: string, state: WorkoutAppState) {
         reps: ex.reps,
         completedSets: ex.completedSets,
         pr: ex.pr,
-        iconId: ex.iconId.slice(0, 32),
+        iconId: (ex.iconId ?? 'chest_1').slice(0, 32),
       };
       if (ex.iconAlt) clean.iconAlt = ex.iconAlt.slice(0, 32);
+      if (ex.exercise3dId) clean.exercise3dId = ex.exercise3dId.slice(0, 120);
       if (ex.mode) clean.mode = ex.mode;
       if (ex.workingWeight !== undefined) clean.workingWeight = ex.workingWeight;
       if (ex.restSeconds !== undefined) clean.restSeconds = ex.restSeconds;

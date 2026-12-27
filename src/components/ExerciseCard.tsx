@@ -17,6 +17,7 @@ interface ExerciseCardProps {
   onUpdateDetails: (patch: Partial<Pick<Exercise, 'restSeconds' | 'notes'>>) => void;
   onStartRest: (seconds: number, label: string) => void;
   onOpenPlateCalculator?: (weightKg: number, exerciseName: string) => void;
+  onView3d?: (exercise: Exercise) => void;
 }
 
 export function ExerciseCard({
@@ -34,6 +35,7 @@ export function ExerciseCard({
   onUpdateDetails,
   onStartRest,
   onOpenPlateCalculator,
+  onView3d,
 }: ExerciseCardProps) {
   const isComplete = exercise.completedSets >= exercise.sets;
   const bonusSets = Math.max(0, exercise.completedSets - exercise.sets);
@@ -196,12 +198,16 @@ export function ExerciseCard({
         </div>
 
         <div class="exercise-header-right">
-          <div class="exercise-icons" aria-hidden="true">
-            <img class="exercise-icon" src={`./icons/${exercise.iconId}.png`} alt="" width="34" height="34" loading="lazy" />
-            {exercise.iconAlt && (
-              <img class="exercise-icon" src={`./icons/${exercise.iconAlt}.png`} alt="" width="34" height="34" loading="lazy" />
-            )}
-          </div>
+          {onView3d && (
+            <button
+              type="button"
+              class="btn btn-sm btn-3d"
+              onClick={() => onView3d(exercise)}
+              aria-label={`View 3D form for ${exercise.name}`}
+            >
+              3D Form
+            </button>
+          )}
           {isComplete && collapseWhenDone && (
             <button
               type="button"

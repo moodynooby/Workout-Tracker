@@ -61,6 +61,9 @@ function sanitizeExercise(raw: Partial<Exercise>): Exercise {
     iconId: typeof raw.iconId === 'string' && raw.iconId.trim() ? raw.iconId.trim().slice(0, 32) : 'chest_1',
   };
   if (typeof raw.iconAlt === 'string' && raw.iconAlt.trim()) ex.iconAlt = raw.iconAlt.trim().slice(0, 32);
+  if (typeof raw.exercise3dId === 'string' && raw.exercise3dId.trim()) {
+    ex.exercise3dId = raw.exercise3dId.trim().slice(0, 120);
+  }
   if (raw.mode === 'time' || raw.mode === 'reps') ex.mode = raw.mode;
   if (typeof raw.workingWeight === 'number' && Number.isFinite(raw.workingWeight) && raw.workingWeight >= 0) {
     ex.workingWeight = Math.min(2000, Math.round(raw.workingWeight * 100) / 100);

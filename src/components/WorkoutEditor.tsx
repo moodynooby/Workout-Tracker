@@ -1,5 +1,12 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
-import { AVAILABLE_ICONS, MAX_WORKOUT_SPLITS, STARTER_TEMPLATES } from '../data/defaults';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import {
+  cacheExerciseOffline,
+  findBest3dMatch,
+  loadCatalog3d,
+  type CatalogExercise,
+} from '../data/catalog3d';
+import { MAX_WORKOUT_SPLITS, STARTER_TEMPLATES } from '../data/defaults';
+import type { Sex } from '../player';
 import { makeId, parseImportedState } from '../storage';
 import { formatWeightValue } from '../utils/units';
 import type {
@@ -66,6 +73,8 @@ interface WorkoutEditorProps {
   onNotify: (msg: string, undo?: () => void) => void;
   onApplyTemplate?: (templateKey: keyof typeof STARTER_TEMPLATES, preservePrs: boolean) => void;
   onJumpToSplit?: (splitIdx: number) => void;
+  preferredSex?: Sex;
+  onPreview3d?: (exercise: CatalogExercise) => void;
 }
 
 export function WorkoutEditor({
@@ -77,6 +86,8 @@ export function WorkoutEditor({
   onNotify,
   onApplyTemplate,
   onJumpToSplit,
+  preferredSex = 'male',
+  onPreview3d,
 }: WorkoutEditorProps) {
   const [selectedSplitIdx, setSelectedSplitIdx] = useState(
     Math.min(state.activeSplitIndex, Math.max(0, state.workouts.length - 1))
@@ -91,7 +102,26 @@ export function WorkoutEditor({
   const [pendingDeleteExIdx, setPendingDeleteExIdx] = useState<number | null>(null);
   const [pendingImport, setPendingImport] = useState<WorkoutAppState | null>(null);
   const [importError, setImportError] = useState('');
+  const [catalog, setCatalog] = useState<CatalogExercise[]>([]);
+  const [showDbPicker, setShowDbPicker] = useState(false);
+  const [dbQuery, setDbQuery] = useState('');
   const pendingFocusExIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    void loadCatalog3d().then(setCatalog).catch(() => {});
+  }, []);
+
+  const dbMatches = useMemo(() => {
+    const q = dbQuery.trim().toLowerCase();
+    const list = q
+      ? catalog.filter(
+          (item) =>
+            item.name.toLowerCase().includes(q) ||
+            item.muscles.some((m) => m.name.toLowerCase().includes(q))
+        )
+      : catalog;
+    return list.slice(0, 25);
+  }, [catalog, dbQuery]);
 
   // Always clamp index so edits never target an out-of-bounds split after reset/import
   const safeSplitIdx = Math.min(selectedSplitIdx, Math.max(0, state.workouts.length - 1));
@@ -245,6 +275,29 @@ export function WorkoutEditor({
     }));
     setExpandedExId(newId);
     pendingFocusExIdRef.current = newId;
+  };
+
+  const addExerciseFrom3dDb = (item: CatalogExercise) => {
+    if (!split) return;
+    const newId = makeId('ex');
+    const newEx: Exercise = {
+      id: newId,
+      name: item.name,
+      sets: 3,
+      reps: 10,
+      completedSets: 0,
+      pr: 0,
+      exercise3dId: item.id,
+      mode: 'reps',
+    };
+    updateSplit(safeSplitIdx, (w) => ({
+      ...w,
+      exercises: [...w.exercises, newEx],
+    }));
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      void cacheExerciseOffline(item.id, preferredSex).catch(() => {});
+    }
+    onNotify(`Added "${item.name}" with 3D animation`);
   };
 
   const duplicateExercise = (exIdx: number) => {
@@ -719,10 +772,63 @@ export function WorkoutEditor({
 
             <div class="editor-exercises-header">
               <h3>Exercises ({split.exercises.length})</h3>
-              <button type="button" class="btn btn-sm btn-primary" onClick={addExercise}>
-                + Add Exercise
-              </button>
+              <div class="editor-add-actions">
+                <button
+                  type="button"
+                  class={`btn btn-sm ${showDbPicker ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setShowDbPicker((v) => !v)}
+                >
+                  {showDbPicker ? 'Hide 3D DB' : '+ Add from 3D DB'}
+                </button>
+                <button type="button" class="btn btn-sm btn-primary" onClick={addExercise}>
+                  + Add Exercise
+                </button>
+              </div>
             </div>
+
+            {showDbPicker && (
+              <div class="db-picker-box">
+                <input
+                  type="search"
+                  class="text-input"
+                  placeholder="Search 680 3D exercises (e.g. Bench Press, Squat, Curl)..."
+                  aria-label="Search 3D animation database"
+                  value={dbQuery}
+                  onInput={(e) => setDbQuery((e.target as HTMLInputElement).value)}
+                />
+                <div class="db-picker-list">
+                  {dbMatches.map((item) => (
+                    <div key={item.id} class="db-picker-row">
+                      <div class="db-picker-info">
+                        <strong>{item.name}</strong>
+                        <span>{item.muscles.slice(0, 2).map((m) => m.name).join(', ')}</span>
+                      </div>
+                      <div class="db-picker-btns">
+                        {onPreview3d && (
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-ghost"
+                            onClick={() => onPreview3d(item)}
+                          >
+                            Preview
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-primary"
+                          onClick={() => addExerciseFrom3dDb(item)}
+                        >
+                          + Add
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {dbMatches.length === 0 && (
+                    <p class="db-picker-empty">No 3D exercises match "{dbQuery}".</p>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div class="editor-exercise-list">
               {split.exercises.length === 0 ? (
@@ -736,11 +842,9 @@ export function WorkoutEditor({
                 split.exercises.map((ex, exIdx) => {
                   const isExpanded = expandedExId === ex.id;
                   const mode: ExerciseMode = ex.mode === 'time' ? 'time' : 'reps';
-                  const primaryIconLabel =
-                    AVAILABLE_ICONS.find((ic) => ic.id === ex.iconId)?.label ?? ex.iconId;
-                  const secondaryIconLabel = ex.iconAlt
-                    ? AVAILABLE_ICONS.find((ic) => ic.id === ex.iconAlt)?.label ?? ex.iconAlt
-                    : 'None';
+                  const matched3d =
+                    (ex.exercise3dId ? catalog.find((c) => c.id === ex.exercise3dId) : null) ??
+                    findBest3dMatch(ex.name, catalog);
                   const moveTargetIdx = state.workouts.findIndex(
                     (w, i) => i !== safeSplitIdx && w.id === moveTargetSplitId
                   );
@@ -753,13 +857,6 @@ export function WorkoutEditor({
                         aria-expanded={isExpanded}
                         onClick={() => setExpandedExId(isExpanded ? null : ex.id)}
                       >
-                        <img
-                          src={`./icons/${ex.iconId}.png`}
-                          alt=""
-                          class="exercise-icon editor-thumb"
-                          width="28"
-                          height="28"
-                        />
                         <span class="editor-ex-title-group">
                           <strong>{ex.name}</strong>
                           <span class="editor-ex-sub">
@@ -914,52 +1011,45 @@ export function WorkoutEditor({
                           </div>
                         </div>
 
-                        <div class="field-group">
-                          <span class="field-label-text">Primary Icon · {primaryIconLabel}</span>
-                          <div class="icon-picker-grid" role="group" aria-label={`Primary icon for ${ex.name}`}>
-                            {AVAILABLE_ICONS.map((ic) => (
-                              <button
-                                key={ic.id}
-                                type="button"
-                                class={`icon-option ${ex.iconId === ic.id ? 'icon-option-active' : ''}`}
-                                aria-pressed={ex.iconId === ic.id}
-                                aria-label={ic.label}
-                                title={ic.label}
-                                onClick={() => updateExercise(exIdx, { iconId: ic.id })}
+                        {catalog.length > 0 && (
+                          <div class="editor-3d-link-row">
+                            <div class="field-group flex-1">
+                              <label for={`ex-3d-${ex.id}`}>
+                                3D Animation {!ex.exercise3dId && matched3d ? '(Auto-matched)' : ''}
+                              </label>
+                              <select
+                                id={`ex-3d-${ex.id}`}
+                                class="select-input"
+                                value={ex.exercise3dId ?? ''}
+                                onChange={(e) => {
+                                  const nextId = (e.target as HTMLSelectElement).value || undefined;
+                                  updateExercise(exIdx, { exercise3dId: nextId });
+                                  if (nextId && (typeof navigator === 'undefined' || navigator.onLine)) {
+                                    void cacheExerciseOffline(nextId, preferredSex).catch(() => {});
+                                  }
+                                }}
                               >
-                                <img src={`./icons/${ic.id}.png`} alt="" width="28" height="28" />
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div class="field-group">
-                          <span class="field-label-text">Secondary Icon · {secondaryIconLabel}</span>
-                          <div class="icon-picker-grid" role="group" aria-label={`Secondary icon for ${ex.name}`}>
-                            <button
-                              type="button"
-                              class={`icon-option icon-option-none ${!ex.iconAlt ? 'icon-option-active' : ''}`}
-                              aria-pressed={!ex.iconAlt}
-                              title="None"
-                              onClick={() => updateExercise(exIdx, { iconAlt: undefined })}
-                            >
-                              None
-                            </button>
-                            {AVAILABLE_ICONS.map((ic) => (
+                                <option value="">
+                                  {matched3d ? `Auto: ${matched3d.name}` : 'Auto-match by name'}
+                                </option>
+                                {catalog.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            {matched3d && onPreview3d && (
                               <button
-                                key={ic.id}
                                 type="button"
-                                class={`icon-option ${ex.iconAlt === ic.id ? 'icon-option-active' : ''}`}
-                                aria-pressed={ex.iconAlt === ic.id}
-                                aria-label={`Secondary: ${ic.label}`}
-                                title={ic.label}
-                                onClick={() => updateExercise(exIdx, { iconAlt: ic.id })}
+                                class="btn btn-sm btn-3d"
+                                onClick={() => onPreview3d(matched3d)}
                               >
-                                <img src={`./icons/${ic.id}.png`} alt="" width="28" height="28" />
+                                3D View
                               </button>
-                            ))}
+                            )}
                           </div>
-                        </div>
+                        )}
 
                         <div class="editor-ex-actions">
                           <button

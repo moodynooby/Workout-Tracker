@@ -6,6 +6,12 @@ import { ExerciseCard } from './components/ExerciseCard';
 import { PlateCalculatorModal } from './components/PlateCalculatorModal';
 import { RestTimer } from './components/RestTimer';
 import {
+  cacheExerciseOffline,
+  findBest3dMatch,
+  loadCatalog3d,
+  type CatalogExercise,
+} from './data/catalog3d';
+import {
   createDefaultState,
   EXP_PER_LEVEL,
   EXP_PER_SET,
@@ -28,6 +34,7 @@ import {
   subscribeUserProfile,
   syncFullWorkoutState,
 } from './firebase';
+import type { Sex } from './player';
 import {
   applyExpDelta,
   clearLocalState,
@@ -50,14 +57,30 @@ import type {
 import { playChime, triggerHaptic } from './utils/sound';
 import { formatDuration, formatWeightLabel } from './utils/units';
 
+const Exercise3DModal = lazy(() =>
+  import('./components/Exercise3DModal').then((m) => ({ default: m.Exercise3DModal }))
+);
 const HistoryView = lazy(() =>
   import('./components/HistoryView').then((m) => ({ default: m.HistoryView }))
+);
+const Library3DView = lazy(() =>
+  import('./components/Library3DView').then((m) => ({ default: m.Library3DView }))
 );
 const WorkoutEditor = lazy(() =>
   import('./components/WorkoutEditor').then((m) => ({ default: m.WorkoutEditor }))
 );
 
-type ActiveTab = 'workout' | 'editor' | 'history';
+type ActiveTab = 'workout' | 'library' | 'editor' | 'history';
+
+const PREFERRED_SEX_STORAGE_KEY = 'workoutTracker.preferredSex';
+
+function loadPreferredSex(): Sex {
+  try {
+    return localStorage.getItem(PREFERRED_SEX_STORAGE_KEY) === 'female' ? 'female' : 'male';
+  } catch {
+    return 'male';
+  }
+}
 
 interface ToastState {
   id: number;
@@ -162,6 +185,8 @@ export function App() {
     weightKg: number;
     name: string;
   } | null>(null);
+  const [preferredSex, setPreferredSex] = useState<Sex>(() => loadPreferredSex());
+  const [modal3dExercise, setModal3dExercise] = useState<CatalogExercise | null>(null);
 
   const initialActiveSessionRef = useRef<PersistedActiveSession | null>(null);
   if (initialActiveSessionRef.current === null) {
@@ -199,6 +224,15 @@ export function App() {
   useEffect(() => {
     saveState(state);
   }, [state]);
+
+  // Persist 3D avatar sex locally (kept out of state.settings for strict v3 firestore.rules)
+  useEffect(() => {
+    try {
+      localStorage.setItem(PREFERRED_SEX_STORAGE_KEY, preferredSex);
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [preferredSex]);
 
   // Persist active session metadata across reloads
   useEffect(() => {
@@ -1113,6 +1147,66 @@ export function App() {
     }
   };
 
+  const handleViewExercise3d = async (ex: Exercise) => {
+    try {
+      const catalog = await loadCatalog3d();
+      const match =
+        (ex.exercise3dId ? catalog.find((c) => c.id === ex.exercise3dId) : null) ??
+        findBest3dMatch(ex.name, catalog);
+      if (match) {
+        setModal3dExercise(match);
+      } else {
+        notify(`No 3D match found for "${ex.name}". Pick one in Editor or 3D Guide.`);
+      }
+    } catch {
+      notify('Could not load 3D exercise catalog.');
+    }
+  };
+
+  const handleAddExerciseFrom3d = (item: CatalogExercise) => {
+    if (!activeSplit) return;
+    const n = item.name.toLowerCase();
+    const primary = (item.muscles[0]?.name ?? '').toLowerCase();
+    const iconId =
+      n.includes('treadmill') || n.includes('run') || n.includes('cardio')
+        ? 'cardio_2'
+        : n.includes('cable') || n.includes('pulldown') || n.includes('pushdown')
+          ? 'cable_3'
+          : primary.includes('quad') || primary.includes('glute') || primary.includes('hamstring')
+            ? 'leg_1'
+            : primary.includes('bicep') || n.includes('curl')
+              ? 'hand'
+              : 'chest_1';
+
+    setState((prev) => ({
+      ...prev,
+      workouts: prev.workouts.map((w, idx) =>
+        idx !== activeSplitIdx
+          ? w
+          : {
+              ...w,
+              exercises: [
+                ...w.exercises,
+                {
+                  id: makeId('ex'),
+                  name: item.name,
+                  sets: 3,
+                  reps: 10,
+                  completedSets: 0,
+                  pr: 0,
+                  iconId,
+                  exercise3dId: item.id,
+                },
+              ],
+            }
+      ),
+    }));
+    if (online) {
+      void cacheExerciseOffline(item.id, preferredSex).catch(() => {});
+    }
+    notify(`Added "${item.name}" to ${activeSplit.name}`);
+  };
+
   const handleWorkoutTabKeyDown = (e: KeyboardEvent, idx: number) => {
     const count = state.workouts.length;
     if (count === 0) return;
@@ -1258,6 +1352,14 @@ export function App() {
             {activeSplitTarget > 0 && activeSplitCompleted > 0 && (
               <span class="nav-badge">{activeSplitCompleted}/{activeSplitTarget}</span>
             )}
+          </button>
+          <button
+            type="button"
+            class={`nav-tab ${activeTab === 'library' ? 'nav-tab-active' : ''}`}
+            aria-current={activeTab === 'library' ? 'page' : undefined}
+            onClick={() => setActiveTab('library')}
+          >
+            3D Guide
           </button>
           <button
             type="button"
@@ -1462,6 +1564,7 @@ export function App() {
                         onOpenPlateCalculator={(weightKg, name) =>
                           setPlateCalcTarget({ splitIdx: activeSplitIdx, exIdx, weightKg, name })
                         }
+                        onView3d={(item) => void handleViewExercise3d(item)}
                       />
                     ))}
                   </div>
@@ -1482,7 +1585,7 @@ export function App() {
               ) : (
                 <div class="empty-state">
                   <p style={{ margin: '0 0 0.75rem' }}>
-                    No exercises in this split yet. Switch to the <strong>Editor</strong> tab to add exercises.
+                    No exercises in this split yet. Switch to the <strong>Editor</strong> or <strong>3D Guide</strong> tab to add exercises.
                   </p>
                   <button
                     type="button"
@@ -1518,10 +1621,24 @@ export function App() {
           </>
         )}
 
+        {activeTab === 'library' && (
+          <Suspense fallback={<p class="empty-state">Loading…</p>}>
+            <Library3DView
+              activeSplit={activeSplit}
+              sex={preferredSex}
+              onChangeSex={setPreferredSex}
+              onOpen3d={(ex) => setModal3dExercise(ex)}
+              onAddExerciseToSplit={handleAddExerciseFrom3d}
+              onNotify={notify}
+            />
+          </Suspense>
+        )}
+
         {activeTab === 'editor' && (
           <Suspense fallback={<p class="empty-state">Loading…</p>}>
             <WorkoutEditor
               state={state}
+              preferredSex={preferredSex}
               onUpdateWorkouts={handleUpdateWorkouts}
               onUpdateSettings={handleUpdateSettings}
               onImportState={(next) => {
@@ -1539,6 +1656,7 @@ export function App() {
                 setActiveTab('workout');
               }}
               onNotify={notify}
+              onPreview3d={(ex) => setModal3dExercise(ex)}
             />
           </Suspense>
         )}
@@ -1791,6 +1909,18 @@ export function App() {
           });
         }}
       />
+
+      {modal3dExercise !== null && (
+        <Suspense fallback={null}>
+          <Exercise3DModal
+            exercise={modal3dExercise}
+            sex={preferredSex}
+            onChangeSex={setPreferredSex}
+            onClose={() => setModal3dExercise(null)}
+            onCached={() => notify('Exercise cached for offline viewing!')}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

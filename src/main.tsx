@@ -7,7 +7,7 @@ render(<App />, document.getElementById('app')!);
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js').catch(() => {
-      // Ignore registration failures in unsupported contexts
+      // Service worker registration is best-effort
     });
   });
 }
