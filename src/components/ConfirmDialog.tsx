@@ -74,7 +74,7 @@ export function ConfirmDialog({
       onClick={handleDialogClick}
       {...({ closedby: 'any' } as Record<string, string>)}
     >
-      <h1 id={titleId} class="dialog-title">{title}</h1>
+      <h2 id={titleId} class="dialog-title">{title}</h2>
       {message && <p class="dialog-message">{message}</p>}
       {children}
       <form method="dialog" class="dialog-actions">
@@ -96,11 +96,12 @@ export function ConfirmDialog({
 interface ModalDialogProps {
   open: boolean;
   title: string;
+  preventDismiss?: boolean;
   onClose: () => void;
   children: ComponentChildren;
 }
 
-export function ModalDialog({ open, title, onClose, children }: ModalDialogProps) {
+export function ModalDialog({ open, title, preventDismiss = false, onClose, children }: ModalDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
 
@@ -115,7 +116,14 @@ export function ModalDialog({ open, title, onClose, children }: ModalDialogProps
     }
   }, [open]);
 
+  const handleCancel = (e: Event) => {
+    if (preventDismiss) {
+      e.preventDefault();
+    }
+  };
+
   const handleDialogClick = (e: MouseEvent) => {
+    if (preventDismiss) return;
     const dialog = dialogRef.current;
     if (!dialog || e.target !== dialog) return;
     const rect = dialog.getBoundingClientRect();
@@ -134,20 +142,23 @@ export function ModalDialog({ open, title, onClose, children }: ModalDialogProps
       ref={dialogRef}
       class="confirm-dialog modal-dialog"
       aria-labelledby={titleId}
+      onCancel={handleCancel}
       onClose={onClose}
       onClick={handleDialogClick}
-      {...({ closedby: 'any' } as Record<string, string>)}
+      {...({ closedby: preventDismiss ? 'none' : 'any' } as Record<string, string>)}
     >
       <div class="dialog-header">
-        <h1 id={titleId} class="dialog-title">{title}</h1>
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost dialog-close-btn"
-          onClick={() => dialogRef.current?.close()}
-          aria-label="Close dialog"
-        >
-          ✕
-        </button>
+        <h2 id={titleId} class="dialog-title">{title}</h2>
+        {!preventDismiss && (
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost dialog-close-btn"
+            onClick={() => dialogRef.current?.close()}
+            aria-label="Close dialog"
+          >
+            ✕
+          </button>
+        )}
       </div>
       {children}
     </dialog>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { AVAILABLE_ICONS, MAX_WORKOUT_SPLITS } from '../data/defaults';
+import { AVAILABLE_ICONS, MAX_WORKOUT_SPLITS, STARTER_TEMPLATES } from '../data/defaults';
 import { makeId, parseImportedState } from '../storage';
 import type {
   AppSettings,
@@ -12,6 +12,14 @@ import type {
 } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
 
+type TemplateKey = keyof typeof STARTER_TEMPLATES;
+
+const REST_PRESETS = [60, 90, 120, 180] as const;
+
+function clampRestSeconds(value: number): number {
+  return Math.max(15, Math.min(600, Math.round(value)));
+}
+
 interface WorkoutEditorProps {
   state: WorkoutAppState;
   onUpdateWorkouts: (workouts: WorkoutSplit[], nextActiveIndex?: number) => void;
@@ -19,6 +27,8 @@ interface WorkoutEditorProps {
   onImportState: (next: WorkoutAppState) => void;
   onResetDefaults: () => void;
   onNotify: (msg: string, undo?: () => void) => void;
+  onApplyTemplate?: (templateKey: keyof typeof STARTER_TEMPLATES, preservePrs: boolean) => void;
+  onJumpToSplit?: (splitIdx: number) => void;
 }
 
 export function WorkoutEditor({
@@ -28,14 +38,18 @@ export function WorkoutEditor({
   onImportState,
   onResetDefaults,
   onNotify,
+  onApplyTemplate,
+  onJumpToSplit,
 }: WorkoutEditorProps) {
   const [selectedSplitIdx, setSelectedSplitIdx] = useState(
     Math.min(state.activeSplitIndex, Math.max(0, state.workouts.length - 1))
   );
   const [expandedExId, setExpandedExId] = useState<string | null>(null);
+  const [moveTargetSplitId, setMoveTargetSplitId] = useState('');
   const [newSplitName, setNewSplitName] = useState('');
   const [splitNameError, setSplitNameError] = useState('');
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [pendingTemplateKey, setPendingTemplateKey] = useState<TemplateKey | null>(null);
   const [pendingDeleteSplitIdx, setPendingDeleteSplitIdx] = useState<number | null>(null);
   const [pendingDeleteExIdx, setPendingDeleteExIdx] = useState<number | null>(null);
   const [pendingImport, setPendingImport] = useState<WorkoutAppState | null>(null);
@@ -51,6 +65,10 @@ export function WorkoutEditor({
       setSelectedSplitIdx(safeSplitIdx);
     }
   }, [safeSplitIdx, selectedSplitIdx]);
+
+  useEffect(() => {
+    setMoveTargetSplitId('');
+  }, [expandedExId, safeSplitIdx]);
 
   useEffect(() => {
     const id = pendingFocusExIdRef.current;
@@ -69,6 +87,24 @@ export function WorkoutEditor({
   const updateSplit = (idx: number, updater: (w: WorkoutSplit) => WorkoutSplit) => {
     const next = state.workouts.map((w, i) => (i === idx ? updater(w) : w));
     onUpdateWorkouts(next);
+  };
+
+  const moveSplit = (fromIdx: number, toIdx: number) => {
+    if (toIdx < 0 || toIdx >= state.workouts.length || fromIdx === toIdx) return;
+    const activeSplitId = state.workouts[state.activeSplitIndex]?.id;
+    const next = [...state.workouts];
+    const movingSplit = next[fromIdx];
+    next[fromIdx] = next[toIdx];
+    next[toIdx] = movingSplit;
+    const nextActiveIndex = activeSplitId
+      ? next.findIndex((w) => w.id === activeSplitId)
+      : -1;
+    setSelectedSplitIdx(toIdx);
+    onUpdateWorkouts(next, nextActiveIndex >= 0 ? nextActiveIndex : state.activeSplitIndex);
+    window.requestAnimationFrame(() => {
+      const tab = document.getElementById(`editor-split-tab-${movingSplit.id}`);
+      tab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
   };
 
   const addSplit = (e: Event) => {
@@ -168,6 +204,29 @@ export function WorkoutEditor({
     updateSplit(safeSplitIdx, (w) => ({ ...w, exercises: copy }));
   };
 
+  const moveExerciseToSplit = (exIdx: number, targetSplitIdx: number) => {
+    if (!split) return;
+    const ex = split.exercises[exIdx];
+    const targetSplit = state.workouts[targetSplitIdx];
+    if (!ex || !targetSplit || targetSplitIdx === safeSplitIdx) return;
+    const prevWorkouts = state.workouts;
+    const next = state.workouts.map((w, i) => {
+      if (i === safeSplitIdx) {
+        return { ...w, exercises: w.exercises.filter((_, j) => j !== exIdx) };
+      }
+      if (i === targetSplitIdx) {
+        return { ...w, exercises: [...w.exercises, { ...ex, completedSets: 0 }] };
+      }
+      return w;
+    });
+    onUpdateWorkouts(next);
+    setExpandedExId(null);
+    setMoveTargetSplitId('');
+    onNotify(`Moved "${ex.name}" to "${targetSplit.name}"`, () => {
+      onUpdateWorkouts(prevWorkouts);
+    });
+  };
+
   const confirmDeleteExercise = (exIdx: number) => {
     if (!split) return;
     const prevWorkouts = state.workouts;
@@ -224,14 +283,17 @@ export function WorkoutEditor({
     if (next >= 0) {
       e.preventDefault();
       setSelectedSplitIdx(next);
+      setExpandedExId(null);
       const target = document.getElementById(`editor-split-tab-${state.workouts[next].id}`);
       target?.focus();
+      target?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   };
 
   const deleteSplitTarget = pendingDeleteSplitIdx !== null ? state.workouts[pendingDeleteSplitIdx] : null;
   const deleteExTarget =
     pendingDeleteExIdx !== null && split ? split.exercises[pendingDeleteExIdx] : null;
+  const pendingTemplate = pendingTemplateKey ? STARTER_TEMPLATES[pendingTemplateKey] : null;
   const wakeLockSupported = typeof navigator !== 'undefined' && 'wakeLock' in navigator;
 
   return (
@@ -295,24 +357,46 @@ export function WorkoutEditor({
             </select>
           </div>
 
-          <div class="field-inline">
-            <label for="default-rest">Default rest timer</label>
-            <select
-              id="default-rest"
-              class="select-input"
-              value={state.settings.defaultRestSeconds}
-              onChange={(e) =>
-                onUpdateSettings({
-                  ...state.settings,
-                  defaultRestSeconds: Number((e.target as HTMLSelectElement).value),
-                })
-              }
-            >
-              <option value={60}>60s</option>
-              <option value={90}>90s</option>
-              <option value={120}>120s</option>
-              <option value={180}>180s</option>
-            </select>
+          <div class="field-group">
+            <label for="default-rest">Default rest timer (seconds)</label>
+            <div class="timer-presets" role="group" aria-label="Default rest presets">
+              {REST_PRESETS.map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  class={`chip ${state.settings.defaultRestSeconds === sec ? 'chip-active' : ''}`}
+                  aria-pressed={state.settings.defaultRestSeconds === sec}
+                  onClick={() =>
+                    onUpdateSettings({
+                      ...state.settings,
+                      defaultRestSeconds: sec,
+                    })
+                  }
+                >
+                  {sec}s
+                </button>
+              ))}
+              <input
+                id="default-rest"
+                type="number"
+                min="15"
+                max="600"
+                step="5"
+                class="text-input"
+                style={{ width: '5.5rem' }}
+                value={state.settings.defaultRestSeconds}
+                onChange={(e) => {
+                  const input = e.target as HTMLInputElement;
+                  const raw = parseInt(input.value, 10);
+                  const nextRest = Number.isNaN(raw) ? 90 : clampRestSeconds(raw);
+                  input.value = String(nextRest);
+                  onUpdateSettings({
+                    ...state.settings,
+                    defaultRestSeconds: nextRest,
+                  });
+                }}
+              />
+            </div>
           </div>
 
           <label class="toggle-row">
@@ -385,7 +469,7 @@ export function WorkoutEditor({
           )}
         </div>
 
-        <div class="split-tabs" role="tablist" aria-label="Edit split">
+        <div class="split-tabs scroller-fade" role="tablist" aria-label="Edit split">
           {state.workouts.map((w, idx) => (
             <button
               key={w.id}
@@ -429,7 +513,11 @@ export function WorkoutEditor({
         )}
 
         {split && (
-          <div class="split-editor-box">
+          <div
+            class="split-editor-box"
+            role="tabpanel"
+            aria-labelledby={`editor-split-tab-${split.id}`}
+          >
             <div class="split-name-row">
               <div class="field-group">
                 <label for="split-rename">Split Name</label>
@@ -466,6 +554,38 @@ export function WorkoutEditor({
               </button>
             </div>
 
+            <div class="editor-ex-actions" style={{ marginTop: '0.5rem' }}>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                onClick={() => moveSplit(safeSplitIdx, safeSplitIdx - 1)}
+                disabled={safeSplitIdx === 0}
+                aria-label={`Move ${split.name} left`}
+                title="Move split left"
+              >
+                ← Move Left
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                onClick={() => moveSplit(safeSplitIdx, safeSplitIdx + 1)}
+                disabled={safeSplitIdx >= state.workouts.length - 1}
+                aria-label={`Move ${split.name} right`}
+                title="Move split right"
+              >
+                Move Right →
+              </button>
+              {onJumpToSplit && (
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  onClick={() => onJumpToSplit(safeSplitIdx)}
+                >
+                  Use in Workout
+                </button>
+              )}
+            </div>
+
             <div class="editor-exercises-header">
               <h3>Exercises ({split.exercises.length})</h3>
               <button type="button" class="btn btn-sm btn-primary" onClick={addExercise}>
@@ -474,10 +594,26 @@ export function WorkoutEditor({
             </div>
 
             <div class="editor-exercise-list">
-              {split.exercises.map((ex, exIdx) => {
-                const isExpanded = expandedExId === ex.id;
-                const mode: ExerciseMode = ex.mode === 'time' ? 'time' : 'reps';
-                return (
+              {split.exercises.length === 0 ? (
+                <div class="empty-state">
+                  <p style={{ margin: '0 0 0.75rem' }}>No exercises in {split.name} yet.</p>
+                  <button type="button" class="btn btn-sm btn-primary" onClick={addExercise}>
+                    + Add Exercise
+                  </button>
+                </div>
+              ) : (
+                split.exercises.map((ex, exIdx) => {
+                  const isExpanded = expandedExId === ex.id;
+                  const mode: ExerciseMode = ex.mode === 'time' ? 'time' : 'reps';
+                  const primaryIconLabel =
+                    AVAILABLE_ICONS.find((ic) => ic.id === ex.iconId)?.label ?? ex.iconId;
+                  const secondaryIconLabel = ex.iconAlt
+                    ? AVAILABLE_ICONS.find((ic) => ic.id === ex.iconAlt)?.label ?? ex.iconAlt
+                    : 'None';
+                  const moveTargetIdx = state.workouts.findIndex(
+                    (w, i) => i !== safeSplitIdx && w.id === moveTargetSplitId
+                  );
+                  return (
                   <div key={ex.id} class={`editor-exercise-item ${isExpanded ? 'editor-exercise-expanded' : ''}`}>
                     <div class="editor-ex-summary">
                       <button
@@ -648,7 +784,7 @@ export function WorkoutEditor({
                         </div>
 
                         <div class="field-group">
-                          <span class="field-label-text">Primary Icon</span>
+                          <span class="field-label-text">Primary Icon · {primaryIconLabel}</span>
                           <div class="icon-picker-grid" role="group" aria-label={`Primary icon for ${ex.name}`}>
                             {AVAILABLE_ICONS.map((ic) => (
                               <button
@@ -657,6 +793,7 @@ export function WorkoutEditor({
                                 class={`icon-option ${ex.iconId === ic.id ? 'icon-option-active' : ''}`}
                                 aria-pressed={ex.iconId === ic.id}
                                 aria-label={ic.label}
+                                title={ic.label}
                                 onClick={() => updateExercise(exIdx, { iconId: ic.id })}
                               >
                                 <img src={`./icons/${ic.id}.png`} alt="" width="28" height="28" />
@@ -666,12 +803,13 @@ export function WorkoutEditor({
                         </div>
 
                         <div class="field-group">
-                          <span class="field-label-text">Secondary Icon (optional)</span>
+                          <span class="field-label-text">Secondary Icon · {secondaryIconLabel}</span>
                           <div class="icon-picker-grid" role="group" aria-label={`Secondary icon for ${ex.name}`}>
                             <button
                               type="button"
                               class={`icon-option icon-option-none ${!ex.iconAlt ? 'icon-option-active' : ''}`}
                               aria-pressed={!ex.iconAlt}
+                              title="None"
                               onClick={() => updateExercise(exIdx, { iconAlt: undefined })}
                             >
                               None
@@ -683,6 +821,7 @@ export function WorkoutEditor({
                                 class={`icon-option ${ex.iconAlt === ic.id ? 'icon-option-active' : ''}`}
                                 aria-pressed={ex.iconAlt === ic.id}
                                 aria-label={`Secondary: ${ic.label}`}
+                                title={ic.label}
                                 onClick={() => updateExercise(exIdx, { iconAlt: ic.id })}
                               >
                                 <img src={`./icons/${ic.id}.png`} alt="" width="28" height="28" />
@@ -715,12 +854,50 @@ export function WorkoutEditor({
                           >
                             Duplicate
                           </button>
+                          {state.workouts.length > 1 && (
+                            <>
+                              <label for={`move-split-${ex.id}`} class="visually-hidden">
+                                Move {ex.name} to another split
+                              </label>
+                              <select
+                                id={`move-split-${ex.id}`}
+                                class="select-input"
+                                style={{ width: 'auto', minHeight: '36px', padding: '0.25rem 0.5rem' }}
+                                value={moveTargetSplitId}
+                                onChange={(e) =>
+                                  setMoveTargetSplitId((e.target as HTMLSelectElement).value)
+                                }
+                              >
+                                <option value="">Move to...</option>
+                                {state.workouts
+                                  .filter((_, i) => i !== safeSplitIdx)
+                                  .map((targetSplit) => (
+                                    <option key={targetSplit.id} value={targetSplit.id}>
+                                      {targetSplit.name}
+                                    </option>
+                                  ))}
+                              </select>
+                              <button
+                                type="button"
+                                class="btn btn-sm btn-secondary"
+                                disabled={moveTargetIdx < 0}
+                                onClick={() => {
+                                  if (moveTargetIdx >= 0) {
+                                    moveExerciseToSplit(exIdx, moveTargetIdx);
+                                  }
+                                }}
+                              >
+                                Move
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     )}
                   </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           </div>
         )}
@@ -747,6 +924,24 @@ export function WorkoutEditor({
             {importError}
           </p>
         )}
+        {onApplyTemplate && (
+          <div class="field-group" style={{ marginTop: '0.5rem' }}>
+            <h3 style={{ margin: '0 0 0.25rem', fontSize: '0.9375rem' }}>Load Starter Template</h3>
+            <div class="template-grid">
+              {(Object.keys(STARTER_TEMPLATES) as TemplateKey[]).map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  class="template-btn"
+                  onClick={() => setPendingTemplateKey(key)}
+                >
+                  <strong>{STARTER_TEMPLATES[key].label}</strong>
+                  <span>{STARTER_TEMPLATES[key].description}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
 
       <ConfirmDialog
@@ -760,6 +955,24 @@ export function WorkoutEditor({
           onResetDefaults();
         }}
         onCancel={() => setConfirmResetOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={pendingTemplate !== null}
+        title={pendingTemplate ? `Load "${pendingTemplate.label}"?` : 'Load starter template?'}
+        message="This replaces your current workout splits and resets completed sets. Matching Personal Records (PRs) are preserved by exercise name, along with your Level and History."
+        confirmLabel="Load Template"
+        destructive
+        onConfirm={() => {
+          const key = pendingTemplateKey;
+          setPendingTemplateKey(null);
+          if (key && onApplyTemplate) {
+            onApplyTemplate(key, true);
+            setSelectedSplitIdx(0);
+            setExpandedExId(null);
+          }
+        }}
+        onCancel={() => setPendingTemplateKey(null)}
       />
 
       <ConfirmDialog

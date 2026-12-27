@@ -6,7 +6,7 @@ interface RestTimerProps {
   triggerKey: number;
   triggerSeconds?: number;
   triggerLabel?: string;
-  autoStart: boolean;
+  autoStart?: boolean;
   hidden?: boolean;
   onFinished: () => void;
 }
@@ -92,7 +92,6 @@ export function RestTimer({
   triggerKey,
   triggerSeconds,
   triggerLabel,
-  autoStart,
   hidden = false,
   onFinished,
 }: RestTimerProps) {
@@ -158,7 +157,6 @@ export function RestTimer({
       return;
     }
     prevTriggerKeyRef.current = triggerKey;
-    if (!autoStart) return;
     const secs = triggerSeconds && triggerSeconds > 0 ? triggerSeconds : defaultSeconds;
     const nextEndAt = Date.now() + secs * 1000;
     setDuration(secs);
@@ -168,7 +166,7 @@ export function RestTimer({
     setEndAt(nextEndAt);
     setRunning(true);
     setDoneMessage('');
-  }, [triggerKey, triggerSeconds, triggerLabel, autoStart, defaultSeconds]);
+  }, [triggerKey, triggerSeconds, triggerLabel, defaultSeconds]);
 
   // Timestamp-based countdown so mobile screen lock / background tabs don't drift
   useEffect(() => {
@@ -228,13 +226,17 @@ export function RestTimer({
     const next = Math.max(0, remaining + delta);
     if (next > duration) setDuration(next);
     setRemaining(next);
+    if (next === 0) {
+      endAtRef.current = null;
+      setEndAt(null);
+      setRunning(false);
+      setDoneMessage('');
+      return;
+    }
     if (running) {
       const nextEndAt = Date.now() + next * 1000;
       endAtRef.current = nextEndAt;
       setEndAt(nextEndAt);
-    } else if (endAtRef.current !== null && next === 0) {
-      endAtRef.current = null;
-      setEndAt(null);
     }
     setDoneMessage('');
   };
@@ -288,7 +290,11 @@ export function RestTimer({
               </span>
             )}
           </div>
-          <span class={`timer-value ${remaining === 0 ? 'timer-done' : ''}`}>
+          <span
+            class={`timer-value ${remaining === 0 ? 'timer-done' : ''}`}
+            role="timer"
+            aria-live="off"
+          >
             {formatClock(remaining)}
           </span>
         </div>
@@ -317,6 +323,7 @@ export function RestTimer({
             type="button"
             class="btn btn-sm btn-ghost timer-presets-toggle"
             aria-expanded={expanded}
+            aria-controls="timer-presets-panel"
             onClick={() => setExpanded((e) => !e)}
             aria-label="Toggle timer presets"
           >
@@ -330,7 +337,7 @@ export function RestTimer({
       </div>
 
       {expanded && (
-        <div class="timer-presets">
+        <div id="timer-presets-panel" class="timer-presets">
           {PRESETS.map((secs) => (
             <button
               key={secs}

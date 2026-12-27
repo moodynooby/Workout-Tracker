@@ -127,6 +127,7 @@ export function App() {
   const [timerTrigger, setTimerTrigger] = useState({ key: 0, seconds: undefined as number | undefined, label: undefined as string | undefined });
   const [toast, setToast] = useState<ToastState | null>(null);
   const [user, setUser] = useState<User | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [online, setOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -271,6 +272,7 @@ export function App() {
   // Auth listener
   useEffect(() => {
     const unsubAuth = subscribeAuth((nextUser) => {
+      setAuthChecked(true);
       setUser(nextUser);
       if (!nextUser) {
         pendingProfileSaveRef.current = false;
@@ -542,6 +544,10 @@ export function App() {
   const firstIncompleteIdx = activeSplit
     ? activeSplit.exercises.findIndex((ex) => ex.completedSets < ex.sets)
     : -1;
+  const totalCompletedAllSplits = state.workouts.reduce(
+    (sum, w) => sum + w.exercises.reduce((acc, ex) => acc + ex.completedSets, 0),
+    0
+  );
 
   const setExerciseCompletedSets = (exIdx: number, nextCount: number, triggerRest = false) => {
     const curr = stateRef.current;
@@ -642,7 +648,7 @@ export function App() {
     }
   };
 
-  const handleUpdateWorkingWeight = (exIdx: number, weightKg: number) => {
+  const handleUpdateWorkingWeight = (exIdx: number, weightKg: number | undefined) => {
     setState((prev) => ({
       ...prev,
       workouts: prev.workouts.map((w, wIdx) =>
@@ -650,9 +656,14 @@ export function App() {
           ? w
           : {
               ...w,
-              exercises: w.exercises.map((item, i) =>
-                i === exIdx ? { ...item, workingWeight: weightKg } : item
-              ),
+              exercises: w.exercises.map((item, i) => {
+                if (i !== exIdx) return item;
+                if (weightKg === undefined) {
+                  const { workingWeight: _removed, ...rest } = item;
+                  return rest;
+                }
+                return { ...item, workingWeight: weightKg };
+              }),
             }
       ),
     }));
@@ -820,15 +831,37 @@ export function App() {
     });
   };
 
-  const handleApplyTemplate = (key: keyof typeof STARTER_TEMPLATES) => {
+  const handleApplyTemplate = (key: keyof typeof STARTER_TEMPLATES, preservePrs = false) => {
     const template = STARTER_TEMPLATES[key];
-    setState((prev) => ({
-      ...prev,
-      activeSplitIndex: 0,
-      workouts: template.workouts(),
-      settings: { ...prev.settings, onboardingDone: true },
-    }));
-    notify(`Loaded template: ${template.label}`);
+    setState((prev) => {
+      const nextWorkouts = template.workouts();
+      let workouts = nextWorkouts;
+      if (preservePrs) {
+        const prMap = new Map<string, number>();
+        for (const w of prev.workouts) {
+          for (const ex of w.exercises) {
+            if (ex.pr > 0) {
+              const nameKey = ex.name.trim().toLowerCase();
+              prMap.set(nameKey, Math.max(prMap.get(nameKey) ?? 0, ex.pr));
+            }
+          }
+        }
+        workouts = nextWorkouts.map((w) => ({
+          ...w,
+          exercises: w.exercises.map((ex) => ({
+            ...ex,
+            pr: prMap.get(ex.name.trim().toLowerCase()) ?? ex.pr,
+          })),
+        }));
+      }
+      return {
+        ...prev,
+        activeSplitIndex: 0,
+        workouts,
+        settings: { ...prev.settings, onboardingDone: true },
+      };
+    });
+    notify(`Loaded template: ${template.label}${preservePrs ? ' (PRs preserved)' : ''}`);
   };
 
   const handleClearHistory = () => {
@@ -939,15 +972,17 @@ export function App() {
     : '';
   const syncLabel = !online
     ? 'Offline (Saved Locally)'
-    : user
-      ? syncStatus === 'synced'
-        ? `Synced · ${user.email?.split('@')[0] ?? 'Cloud'}`
-        : syncStatus === 'syncing'
-          ? 'Syncing...'
-          : syncStatus === 'error'
-            ? 'Sync Error'
-            : 'Connecting...'
-      : 'Local Only';
+    : !authChecked
+      ? 'Checking sync...'
+      : user
+        ? syncStatus === 'synced'
+          ? `Synced · ${user.email?.split('@')[0] ?? 'Cloud'}`
+          : syncStatus === 'syncing'
+            ? 'Syncing...'
+            : syncStatus === 'error'
+              ? 'Sync Error'
+              : 'Connecting...'
+        : 'Local Only';
 
   return (
     <div class="app-shell">
@@ -994,7 +1029,16 @@ export function App() {
             >
               {state.settings.soundEnabled ? 'Sound' : 'Muted'}
             </button>
-            {user ? (
+            {!authChecked ? (
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost"
+                disabled
+                aria-busy="true"
+              >
+                Sign In
+              </button>
+            ) : user ? (
               <button
                 type="button"
                 class="btn btn-sm btn-secondary"
@@ -1182,6 +1226,7 @@ export function App() {
                       exercise={ex}
                       unit={state.settings.unit}
                       weightStep={state.settings.weightStep}
+                      defaultRestSeconds={state.settings.defaultRestSeconds}
                       isNextUp={idx === firstIncompleteIdx && activeSplitCompleted > 0}
                       collapseWhenDone={state.settings.collapseCompleted}
                       onIncrementSet={() =>
@@ -1223,6 +1268,7 @@ export function App() {
               <button
                 type="button"
                 class="btn btn-danger-soft btn-block"
+                disabled={totalCompletedAllSplits === 0}
                 onClick={() => setConfirmNewCycleOpen(true)}
               >
                 Reset All Sets (New Cycle)
@@ -1245,6 +1291,11 @@ export function App() {
               }
             }}
             onResetDefaults={handleResetDefaults}
+            onApplyTemplate={handleApplyTemplate}
+            onJumpToSplit={(idx) => {
+              setState((prev) => ({ ...prev, activeSplitIndex: idx }));
+              setActiveTab('workout');
+            }}
             onNotify={notify}
           />
         )}
@@ -1352,8 +1403,9 @@ export function App() {
       <ModalDialog
         open={syncConflict !== null}
         title="Local & cloud data differ"
+        preventDismiss
         onClose={() => {
-          if (syncConflict) void resolveConflict('merge');
+          // Require explicit user choice; do not silently merge on dismiss
         }}
       >
         {syncConflict && (
@@ -1404,10 +1456,8 @@ export function App() {
         {sessionSummary && (
           <>
             {sessionSummary.leveledUpTo !== null && (
-              <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '0.75rem' }}>
-                <span class="badge badge-pr">
-                  Level Up! Lv {sessionSummary.leveledUpTo}!
-                </span>
+              <div class="leveled-up-banner">
+                Level Up! Lv {sessionSummary.leveledUpTo}!
               </div>
             )}
             <div class="summary-grid">

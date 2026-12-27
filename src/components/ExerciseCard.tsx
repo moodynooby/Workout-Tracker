@@ -6,6 +6,7 @@ interface ExerciseCardProps {
   exercise: Exercise;
   unit: WeightUnit;
   weightStep: number;
+  defaultRestSeconds?: number;
   isNextUp: boolean;
   collapseWhenDone: boolean;
   lastSessionHint?: string;
@@ -13,7 +14,7 @@ interface ExerciseCardProps {
   onDecrementSet: () => void;
   onSetCompletedCount: (count: number) => void;
   onUpdatePr: (newPrKg: number) => void;
-  onUpdateWorkingWeight: (weightKg: number) => void;
+  onUpdateWorkingWeight: (weightKg: number | undefined) => void;
   onUpdateDetails: (patch: Partial<Pick<Exercise, 'restSeconds' | 'notes'>>) => void;
   onStartRest: (seconds: number, label: string) => void;
 }
@@ -22,6 +23,7 @@ export function ExerciseCard({
   exercise,
   unit,
   weightStep,
+  defaultRestSeconds,
   isNextUp,
   collapseWhenDone,
   lastSessionHint,
@@ -137,6 +139,9 @@ export function ExerciseCard({
     const trimmed = rawValue.trim();
     if (!trimmed) {
       setWorkInputText('');
+      if (exercise.workingWeight !== undefined) {
+        onUpdateWorkingWeight(undefined);
+      }
       return;
     }
     const parsed = Number.parseFloat(trimmed);
@@ -276,6 +281,7 @@ export function ExerciseCard({
               type="button"
               class={`meta-pill meta-pill-pr ${justUpdatedPr ? 'pr-row-flash' : ''}`}
               aria-expanded={detailsOpen}
+              aria-controls={`details-${exercise.id}`}
               onClick={() => setDetailsOpen((o) => !o)}
             >
               {prDraftKg > 0 ? `PR: ${formatWeightLabel(prDraftKg, unit)}` : 'Set PR'}
@@ -286,6 +292,7 @@ export function ExerciseCard({
                 type="button"
                 class="meta-pill"
                 aria-expanded={detailsOpen}
+                aria-controls={`details-${exercise.id}`}
                 onClick={() => setDetailsOpen((o) => !o)}
               >
                 Work: {formatWeightLabel(exercise.workingWeight, unit)}
@@ -307,6 +314,7 @@ export function ExerciseCard({
               type="button"
               class="meta-pill meta-pill-toggle"
               aria-expanded={detailsOpen}
+              aria-controls={`details-${exercise.id}`}
               onClick={() => setDetailsOpen((o) => !o)}
             >
               {detailsOpen ? 'Close' : 'Weights / Notes'}
@@ -314,7 +322,7 @@ export function ExerciseCard({
           </div>
 
           {detailsOpen && (
-            <div class="exercise-details">
+            <div id={`details-${exercise.id}`} class="exercise-details">
               <div class={`pr-row ${justUpdatedPr ? 'pr-row-flash' : ''}`}>
                 <label class="pr-label" for={`pr-${exercise.id}`}>
                   PR ({unit.toUpperCase()})
@@ -400,7 +408,7 @@ export function ExerciseCard({
                     max="600"
                     step="15"
                     class="text-input compact-input"
-                    placeholder="Default"
+                    placeholder={defaultRestSeconds ? `Default (${defaultRestSeconds}s)` : 'Default'}
                     value={exercise.restSeconds ?? ''}
                     onChange={(e) => {
                       const v = (e.target as HTMLInputElement).value.trim();
