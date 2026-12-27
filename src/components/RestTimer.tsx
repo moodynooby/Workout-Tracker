@@ -269,6 +269,42 @@ export function RestTimer({
     setDoneMessage('');
   };
 
+  const actionsRef = useRef({ toggle, reset, adjust });
+  actionsRef.current = { toggle, reset, adjust };
+
+  useEffect(() => {
+    if (hidden) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('dialog[open]')) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.tagName === 'BUTTON' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.key === ' ') {
+        e.preventDefault();
+        if (!e.repeat) actionsRef.current.toggle();
+      } else if (e.key === 'r' || e.key === 'R') {
+        if (!e.repeat) actionsRef.current.reset();
+      } else if (e.key === '[') {
+        actionsRef.current.adjust(-15);
+      } else if (e.key === ']') {
+        actionsRef.current.adjust(15);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [hidden]);
+
+  const presets = Array.from(new Set([...PRESETS, defaultSeconds])).sort((a, b) => a - b);
   const progress = duration > 0 ? Math.max(0, Math.min(100, (remaining / duration) * 100)) : 0;
 
   return (
@@ -338,7 +374,7 @@ export function RestTimer({
 
       {expanded && (
         <div id="timer-presets-panel" class="timer-presets">
-          {PRESETS.map((secs) => (
+          {presets.map((secs) => (
             <button
               key={secs}
               type="button"

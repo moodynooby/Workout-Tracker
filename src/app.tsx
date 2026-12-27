@@ -1,10 +1,10 @@
 import type { User } from 'firebase/auth';
+import { lazy, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { ConfirmDialog, ModalDialog } from './components/ConfirmDialog';
 import { ExerciseCard } from './components/ExerciseCard';
-import { HistoryView } from './components/HistoryView';
+import { PlateCalculatorModal } from './components/PlateCalculatorModal';
 import { RestTimer } from './components/RestTimer';
-import { WorkoutEditor } from './components/WorkoutEditor';
 import {
   createDefaultState,
   EXP_PER_LEVEL,
@@ -49,6 +49,13 @@ import type {
 } from './types';
 import { playChime, triggerHaptic } from './utils/sound';
 import { formatDuration, formatWeightLabel } from './utils/units';
+
+const HistoryView = lazy(() =>
+  import('./components/HistoryView').then((m) => ({ default: m.HistoryView }))
+);
+const WorkoutEditor = lazy(() =>
+  import('./components/WorkoutEditor').then((m) => ({ default: m.WorkoutEditor }))
+);
 
 type ActiveTab = 'workout' | 'editor' | 'history';
 
@@ -121,6 +128,15 @@ function formatRelativeDay(isoDate: string): string {
   return `${years}y ago`;
 }
 
+function formatSessionSummaryText(s: SessionSummaryData, level: number): string {
+  const parts = [s.splitName, `${s.totalSetsCompleted}/${s.totalSetsTarget} sets`];
+  if (s.durationSeconds > 0) parts.push(formatDuration(s.durationSeconds));
+  if (s.prsHit > 0) parts.push(`${s.prsHit} PR${s.prsHit === 1 ? '' : 's'}`);
+  parts.push(`+${s.expEarned} EXP`);
+  parts.push(`Lv ${level}`);
+  return parts.join(' · ');
+}
+
 export function App() {
   const [state, setState] = useState<WorkoutAppState>(() => loadState());
   const [activeTab, setActiveTab] = useState<ActiveTab>('workout');
@@ -139,6 +155,8 @@ export function App() {
   const [confirmPartialLogOpen, setConfirmPartialLogOpen] = useState(false);
   const [confirmSignOutOpen, setConfirmSignOutOpen] = useState(false);
   const [sessionSummary, setSessionSummary] = useState<SessionSummaryData | null>(null);
+  const [exerciseFilter, setExerciseFilter] = useState('');
+  const [plateCalcTarget, setPlateCalcTarget] = useState<{ weightKg: number; name: string } | null>(null);
 
   const initialActiveSessionRef = useRef<PersistedActiveSession | null>(null);
   if (initialActiveSessionRef.current === null) {
@@ -158,12 +176,17 @@ export function App() {
   const skipNextProfilePush = useRef(false);
   const pendingProfileSaveRef = useRef(false);
   const profileSaveTimerRef = useRef<number | null>(null);
+  const inFlightSyncRef = useRef(false);
   const stateRef = useRef(state);
   stateRef.current = state;
   const userRef = useRef(user);
   userRef.current = user;
   const cloudReadyRef = useRef(cloudReady);
   cloudReadyRef.current = cloudReady;
+  const syncStatusRef = useRef(syncStatus);
+  syncStatusRef.current = syncStatus;
+  const syncConflictRef = useRef(syncConflict);
+  syncConflictRef.current = syncConflict;
   const toastSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -200,9 +223,137 @@ export function App() {
     }
   }, [state.settings.theme]);
 
-  // Track online/offline status
+  const notify = useCallback((message: string, undo?: () => void) => {
+    toastSeqRef.current += 1;
+    const nextId = toastSeqRef.current;
+    setToast({ id: nextId, message, undo });
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((curr) => (curr && curr.id === nextId ? null : curr));
+      toastTimerRef.current = null;
+    }, undo ? 5500 : 3200);
+  }, []);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  }, []);
+
+  const reconcileWithCloud = useCallback(
+    async (uid: string, opts?: { showToast?: boolean }) => {
+      if (inFlightSyncRef.current) return;
+      inFlightSyncRef.current = true;
+      setCloudReady(false);
+      cloudReadyRef.current = false;
+      setSyncStatus('syncing');
+      syncStatusRef.current = 'syncing';
+
+      try {
+        const cloud = await fetchCloudWorkoutState(uid);
+        if (userRef.current?.uid !== uid) return;
+        const local = stateRef.current;
+
+        if (!cloud) {
+          await syncFullWorkoutState(uid, local);
+          if (userRef.current?.uid !== uid) return;
+          setCloudReady(true);
+          cloudReadyRef.current = true;
+          setSyncStatus('synced');
+          syncStatusRef.current = 'synced';
+          if (opts?.showToast) notify('Synced to cloud.');
+          return;
+        }
+
+        const localHasData = hasMeaningfulLocalProgress(local);
+        const cloudHasData = hasMeaningfulLocalProgress(cloud);
+        const sameJson =
+          JSON.stringify({ ...local, settings: { ...local.settings } }) ===
+          JSON.stringify({ ...cloud, settings: { ...cloud.settings } });
+
+        if (!localHasData || sameJson) {
+          skipNextProfilePush.current = true;
+          setState(cloud);
+          setCloudReady(true);
+          cloudReadyRef.current = true;
+          setSyncStatus('synced');
+          syncStatusRef.current = 'synced';
+          if (opts?.showToast) notify('Synced to cloud.');
+          return;
+        }
+
+        if (!cloudHasData) {
+          await syncFullWorkoutState(uid, local);
+          if (userRef.current?.uid !== uid) return;
+          setCloudReady(true);
+          cloudReadyRef.current = true;
+          setSyncStatus('synced');
+          syncStatusRef.current = 'synced';
+          if (opts?.showToast) notify('Synced to cloud.');
+          return;
+        }
+
+        setSyncConflict({ local, cloud });
+        syncConflictRef.current = { local, cloud };
+        setSyncStatus('local');
+        syncStatusRef.current = 'local';
+      } catch {
+        if (userRef.current?.uid === uid) {
+          setSyncStatus('error');
+          syncStatusRef.current = 'error';
+          if (opts?.showToast) notify('Sync failed — still saved locally.');
+        }
+      } finally {
+        inFlightSyncRef.current = false;
+      }
+    },
+    [notify]
+  );
+
+  const retrySync = useCallback(async () => {
+    const activeUser = userRef.current;
+    if (!activeUser) return;
+    if (!cloudReadyRef.current) {
+      if (syncConflictRef.current) return;
+      await reconcileWithCloud(activeUser.uid, { showToast: true });
+      return;
+    }
+    if (inFlightSyncRef.current) return;
+    inFlightSyncRef.current = true;
+    setSyncStatus('syncing');
+    syncStatusRef.current = 'syncing';
+    try {
+      await syncFullWorkoutState(activeUser.uid, stateRef.current);
+      if (userRef.current?.uid !== activeUser.uid) return;
+      setCloudReady(true);
+      cloudReadyRef.current = true;
+      setSyncStatus('synced');
+      syncStatusRef.current = 'synced';
+      notify('Synced to cloud.');
+    } catch {
+      if (userRef.current?.uid === activeUser.uid) {
+        setSyncStatus('error');
+        syncStatusRef.current = 'error';
+        notify('Sync failed — still saved locally.');
+      }
+    } finally {
+      inFlightSyncRef.current = false;
+    }
+  }, [notify, reconcileWithCloud]);
+
+  // Track online/offline status and auto-recover sync on reconnect
   useEffect(() => {
-    const goOnline = () => setOnline(true);
+    const goOnline = () => {
+      setOnline(true);
+      if (
+        userRef.current &&
+        (syncStatusRef.current === 'error' || !cloudReadyRef.current)
+      ) {
+        void retrySync();
+      }
+    };
     const goOffline = () => setOnline(false);
     window.addEventListener('online', goOnline);
     window.addEventListener('offline', goOffline);
@@ -210,7 +361,7 @@ export function App() {
       window.removeEventListener('online', goOnline);
       window.removeEventListener('offline', goOffline);
     };
-  }, []);
+  }, [retrySync]);
 
   // Optional Wake Lock during active workout tab
   useEffect(() => {
@@ -250,39 +401,25 @@ export function App() {
     return () => window.clearInterval(id);
   }, [sessionStartedAt, activeTab]);
 
-  const notify = useCallback((message: string, undo?: () => void) => {
-    toastSeqRef.current += 1;
-    const nextId = toastSeqRef.current;
-    setToast({ id: nextId, message, undo });
-    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast((curr) => (curr && curr.id === nextId ? null : curr));
-      toastTimerRef.current = null;
-    }, undo ? 5500 : 3200);
-  }, []);
-
-  const dismissToast = useCallback(() => {
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
-    setToast(null);
-  }, []);
-
   // Auth listener
   useEffect(() => {
     const unsubAuth = subscribeAuth((nextUser) => {
       setAuthChecked(true);
       setUser(nextUser);
+      userRef.current = nextUser;
       if (!nextUser) {
         pendingProfileSaveRef.current = false;
+        inFlightSyncRef.current = false;
         if (profileSaveTimerRef.current !== null) {
           window.clearTimeout(profileSaveTimerRef.current);
           profileSaveTimerRef.current = null;
         }
         setCloudReady(false);
+        cloudReadyRef.current = false;
         setSyncConflict(null);
+        syncConflictRef.current = null;
         setSyncStatus('local');
+        syncStatusRef.current = 'local';
       }
     });
     return unsubAuth;
@@ -291,60 +428,8 @@ export function App() {
   // Initial sign-in reconciliation (never silently overwrite local progress!)
   useEffect(() => {
     if (!user) return;
-    let cancelled = false;
-    setCloudReady(false);
-    setSyncStatus('syncing');
-
-    const init = async () => {
-      try {
-        const cloud = await fetchCloudWorkoutState(user.uid);
-        if (cancelled) return;
-        const local = stateRef.current;
-
-        if (!cloud) {
-          await syncFullWorkoutState(user.uid, local);
-          if (cancelled) return;
-          setCloudReady(true);
-          setSyncStatus('synced');
-          return;
-        }
-
-        const localHasData = hasMeaningfulLocalProgress(local);
-        const cloudHasData = hasMeaningfulLocalProgress(cloud);
-        const sameJson =
-          JSON.stringify({ ...local, settings: { ...local.settings } }) ===
-          JSON.stringify({ ...cloud, settings: { ...cloud.settings } });
-
-        if (!localHasData || sameJson) {
-          skipNextProfilePush.current = true;
-          setState(cloud);
-          setCloudReady(true);
-          setSyncStatus('synced');
-          return;
-        }
-
-        if (!cloudHasData) {
-          await syncFullWorkoutState(user.uid, local);
-          if (cancelled) return;
-          setCloudReady(true);
-          setSyncStatus('synced');
-          return;
-        }
-
-        setSyncConflict({ local, cloud });
-        setSyncStatus('local');
-      } catch {
-        if (!cancelled) {
-          setSyncStatus('error');
-        }
-      }
-    };
-
-    void init();
-    return () => {
-      cancelled = true;
-    };
-  }, [user]);
+    void reconcileWithCloud(user.uid);
+  }, [user, reconcileWithCloud]);
 
   // Real-time listeners after conflict resolution / cloudReady
   useEffect(() => {
@@ -447,10 +532,13 @@ export function App() {
   }, [flushPendingProfileSave]);
 
   const resolveConflict = async (choice: 'merge' | 'cloud' | 'local') => {
-    if (!user || !syncConflict) return;
+    if (!user || !syncConflict || inFlightSyncRef.current) return;
+    inFlightSyncRef.current = true;
     const { local, cloud } = syncConflict;
     setSyncConflict(null);
+    syncConflictRef.current = null;
     setSyncStatus('syncing');
+    syncStatusRef.current = 'syncing';
     const chosen =
       choice === 'merge' ? mergeWorkoutStates(local, cloud) : choice === 'cloud' ? cloud : local;
     skipNextProfilePush.current = true;
@@ -458,7 +546,9 @@ export function App() {
     try {
       await syncFullWorkoutState(user.uid, chosen, { pruneRemovedLogs: choice !== 'merge' });
       setCloudReady(true);
+      cloudReadyRef.current = true;
       setSyncStatus('synced');
+      syncStatusRef.current = 'synced';
       notify(
         choice === 'merge'
           ? 'Merged local and cloud progress.'
@@ -468,25 +558,18 @@ export function App() {
       );
     } catch {
       setSyncStatus('error');
+      syncStatusRef.current = 'error';
       notify('Could not sync right now — saved locally.');
-    }
-  };
-
-  const retrySync = async () => {
-    if (!user) return;
-    setSyncStatus('syncing');
-    try {
-      await syncFullWorkoutState(user.uid, stateRef.current);
-      setCloudReady(true);
-      setSyncStatus('synced');
-      notify('Synced to cloud.');
-    } catch {
-      setSyncStatus('error');
-      notify('Sync failed — still saved locally.');
+    } finally {
+      inFlightSyncRef.current = false;
     }
   };
 
   const handleSignIn = async () => {
+    if (!online) {
+      notify('You are offline — reconnect to sign in.');
+      return;
+    }
     if (window.self !== window.top) {
       setShowBrowserSignInLink(true);
     }
@@ -510,12 +593,14 @@ export function App() {
   const handleSignOut = async (clearDeviceData: boolean) => {
     setConfirmSignOutOpen(false);
     pendingProfileSaveRef.current = false;
+    inFlightSyncRef.current = false;
     if (profileSaveTimerRef.current !== null) {
       window.clearTimeout(profileSaveTimerRef.current);
       profileSaveTimerRef.current = null;
     }
     await signOutUser();
     setCloudReady(false);
+    cloudReadyRef.current = false;
     if (clearDeviceData) {
       const fresh = createDefaultState();
       clearLocalState();
@@ -532,6 +617,11 @@ export function App() {
 
   const activeSplitIdx = Math.min(state.activeSplitIndex, Math.max(0, state.workouts.length - 1));
   const activeSplit = state.workouts[activeSplitIdx];
+
+  useEffect(() => {
+    setExerciseFilter('');
+  }, [activeSplitIdx]);
+
   const activeSplitCompleted = activeSplit
     ? activeSplit.exercises.reduce((acc, ex) => acc + ex.completedSets, 0)
     : 0;
@@ -544,14 +634,32 @@ export function App() {
   const firstIncompleteIdx = activeSplit
     ? activeSplit.exercises.findIndex((ex) => ex.completedSets < ex.sets)
     : -1;
+  const normalizedFilter =
+    activeSplit && activeSplit.exercises.length >= 6 ? exerciseFilter.trim().toLowerCase() : '';
+  const visibleExercises = activeSplit
+    ? activeSplit.exercises
+        .map((ex, exIdx) => ({ ex, exIdx }))
+        .filter(({ ex }) => {
+          if (!normalizedFilter) return true;
+          return (
+            ex.name.toLowerCase().includes(normalizedFilter) ||
+            (ex.notes?.toLowerCase().includes(normalizedFilter) ?? false)
+          );
+        })
+    : [];
   const totalCompletedAllSplits = state.workouts.reduce(
     (sum, w) => sum + w.exercises.reduce((acc, ex) => acc + ex.completedSets, 0),
     0
   );
 
-  const setExerciseCompletedSets = (exIdx: number, nextCount: number, triggerRest = false) => {
+  const setExerciseCompletedSets = (
+    exIdx: number,
+    nextCount: number,
+    triggerRest = false,
+    splitIdx = activeSplitIdx
+  ) => {
     const curr = stateRef.current;
-    const split = curr.workouts[activeSplitIdx];
+    const split = curr.workouts[splitIdx];
     const ex = split?.exercises[exIdx];
     if (!split || !ex) return;
 
@@ -571,7 +679,7 @@ export function App() {
       level: nextLevel,
       exp: nextExp,
       workouts: prev.workouts.map((w, wIdx) =>
-        wIdx !== activeSplitIdx
+        wIdx !== splitIdx
           ? w
           : {
               ...w,
@@ -738,6 +846,7 @@ export function App() {
     clearActiveSessionStorage();
     setSessionSummary({
       splitName: split.name,
+      completedAt: entry.completedAt,
       totalSetsCompleted: totalCompleted,
       totalSetsTarget: totalTarget,
       expEarned,
@@ -762,6 +871,31 @@ export function App() {
       }
       setSessionSummary(null);
     });
+  };
+
+  const handleCopySummary = async (summary: SessionSummaryData) => {
+    const text = formatSessionSummaryText(summary, state.level);
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        notify('Summary copied to clipboard.');
+      } else {
+        notify('Clipboard not available on this browser.');
+      }
+    } catch {
+      notify('Could not copy summary.');
+    }
+  };
+
+  const handleShareSummary = async (summary: SessionSummaryData) => {
+    const text = formatSessionSummaryText(summary, state.level);
+    try {
+      await navigator.share({ title: `${summary.splitName} Workout`, text });
+    } catch (err) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        notify('Could not share summary.');
+      }
+    }
   };
 
   const handleCompleteSessionClick = () => {
@@ -1196,6 +1330,16 @@ export function App() {
                 </div>
               </div>
             )}
+            {activeSplit && activeSplit.exercises.length >= 6 && (
+              <input
+                type="search"
+                class="text-input compact-input"
+                placeholder="Filter exercises..."
+                aria-label="Filter exercises"
+                value={exerciseFilter}
+                onInput={(e) => setExerciseFilter((e.target as HTMLInputElement).value)}
+              />
+            )}
           </>
         )}
 
@@ -1219,38 +1363,72 @@ export function App() {
               aria-labelledby={activeSplit ? `split-tab-${activeSplit.id}` : undefined}
             >
               {activeSplit && activeSplit.exercises.length > 0 ? (
-                <div class="exercise-list">
-                  {activeSplit.exercises.map((ex, idx) => (
-                    <ExerciseCard
-                      key={ex.id}
-                      exercise={ex}
-                      unit={state.settings.unit}
-                      weightStep={state.settings.weightStep}
-                      defaultRestSeconds={state.settings.defaultRestSeconds}
-                      isNextUp={idx === firstIncompleteIdx && activeSplitCompleted > 0}
-                      collapseWhenDone={state.settings.collapseCompleted}
-                      onIncrementSet={() =>
-                        setExerciseCompletedSets(idx, ex.completedSets + 1, true)
-                      }
-                      onDecrementSet={() =>
-                        setExerciseCompletedSets(idx, ex.completedSets - 1, false)
-                      }
-                      onSetCompletedCount={(count) =>
-                        setExerciseCompletedSets(idx, count, count > ex.completedSets)
-                      }
-                      onUpdatePr={(newPr) => handleUpdatePr(idx, newPr)}
-                      onUpdateWorkingWeight={(kg) => handleUpdateWorkingWeight(idx, kg)}
-                      onUpdateDetails={(patch) => handleUpdateExerciseDetails(idx, patch)}
-                      onStartRest={(seconds, label) => {
-                        setTimerTrigger((prev) => ({ key: prev.key + 1, seconds, label }));
-                      }}
-                    />
-                  ))}
-                </div>
+                visibleExercises.length > 0 ? (
+                  <div class="exercise-list">
+                    {visibleExercises.map(({ ex, exIdx }) => (
+                      <ExerciseCard
+                        key={ex.id}
+                        exercise={ex}
+                        unit={state.settings.unit}
+                        weightStep={state.settings.weightStep}
+                        defaultRestSeconds={state.settings.defaultRestSeconds}
+                        isNextUp={exIdx === firstIncompleteIdx && activeSplitCompleted > 0}
+                        collapseWhenDone={state.settings.collapseCompleted}
+                        onIncrementSet={() =>
+                          setExerciseCompletedSets(exIdx, ex.completedSets + 1, true)
+                        }
+                        onDecrementSet={() =>
+                          setExerciseCompletedSets(exIdx, ex.completedSets - 1, false)
+                        }
+                        onSetCompletedCount={(count) => {
+                          const prevCount = ex.completedSets;
+                          const targetSplitIdx = activeSplitIdx;
+                          setExerciseCompletedSets(exIdx, count, count > prevCount, targetSplitIdx);
+                          if (count === 0 && prevCount > 0) {
+                            notify(`Reset ${ex.name} sets.`, () => {
+                              setExerciseCompletedSets(exIdx, prevCount, false, targetSplitIdx);
+                            });
+                          }
+                        }}
+                        onUpdatePr={(newPr) => handleUpdatePr(exIdx, newPr)}
+                        onUpdateWorkingWeight={(kg) => handleUpdateWorkingWeight(exIdx, kg)}
+                        onUpdateDetails={(patch) => handleUpdateExerciseDetails(exIdx, patch)}
+                        onStartRest={(seconds, label) => {
+                          setTimerTrigger((prev) => ({ key: prev.key + 1, seconds, label }));
+                        }}
+                        onOpenPlateCalculator={(weightKg, name) =>
+                          setPlateCalcTarget({ weightKg, name })
+                        }
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <div class="empty-state">
+                    <p style={{ margin: '0 0 0.75rem' }}>
+                      No exercises match &ldquo;{exerciseFilter.trim()}&rdquo;.
+                    </p>
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      onClick={() => setExerciseFilter('')}
+                    >
+                      Clear Filter
+                    </button>
+                  </div>
+                )
               ) : (
-                <p class="empty-state">
-                  No exercises in this split yet. Switch to the <strong>Editor</strong> tab to add exercises.
-                </p>
+                <div class="empty-state">
+                  <p style={{ margin: '0 0 0.75rem' }}>
+                    No exercises in this split yet. Switch to the <strong>Editor</strong> tab to add exercises.
+                  </p>
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm"
+                    onClick={() => setActiveTab('editor')}
+                  >
+                    Open Editor
+                  </button>
+                </div>
               )}
             </div>
 
@@ -1278,38 +1456,42 @@ export function App() {
         )}
 
         {activeTab === 'editor' && (
-          <WorkoutEditor
-            state={state}
-            onUpdateWorkouts={handleUpdateWorkouts}
-            onUpdateSettings={handleUpdateSettings}
-            onImportState={(next) => {
-              setState(next);
-              if (user && cloudReady) {
-                void syncFullWorkoutState(user.uid, next, { pruneRemovedLogs: true }).catch(() =>
-                  setSyncStatus('error')
-                );
-              }
-            }}
-            onResetDefaults={handleResetDefaults}
-            onApplyTemplate={handleApplyTemplate}
-            onJumpToSplit={(idx) => {
-              setState((prev) => ({ ...prev, activeSplitIndex: idx }));
-              setActiveTab('workout');
-            }}
-            onNotify={notify}
-          />
+          <Suspense fallback={<p class="empty-state">Loading…</p>}>
+            <WorkoutEditor
+              state={state}
+              onUpdateWorkouts={handleUpdateWorkouts}
+              onUpdateSettings={handleUpdateSettings}
+              onImportState={(next) => {
+                setState(next);
+                if (user && cloudReady) {
+                  void syncFullWorkoutState(user.uid, next, { pruneRemovedLogs: true }).catch(() =>
+                    setSyncStatus('error')
+                  );
+                }
+              }}
+              onResetDefaults={handleResetDefaults}
+              onApplyTemplate={handleApplyTemplate}
+              onJumpToSplit={(idx) => {
+                setState((prev) => ({ ...prev, activeSplitIndex: idx }));
+                setActiveTab('workout');
+              }}
+              onNotify={notify}
+            />
+          </Suspense>
         )}
 
         {activeTab === 'history' && (
-          <HistoryView
-            history={state.history}
-            prLog={state.prLog}
-            unit={state.settings.unit}
-            onClearHistory={handleClearHistory}
-            onDeleteSession={handleDeleteSession}
-            onDeletePr={handleDeletePr}
-            onRepeatSplit={handleRepeatSplit}
-          />
+          <Suspense fallback={<p class="empty-state">Loading…</p>}>
+            <HistoryView
+              history={state.history}
+              prLog={state.prLog}
+              unit={state.settings.unit}
+              onClearHistory={handleClearHistory}
+              onDeleteSession={handleDeleteSession}
+              onDeletePr={handleDeletePr}
+              onRepeatSplit={handleRepeatSplit}
+            />
+          </Suspense>
         )}
       </main>
 
@@ -1501,6 +1683,22 @@ export function App() {
               <button
                 type="button"
                 class="btn btn-secondary btn-block"
+                onClick={() => void handleCopySummary(sessionSummary)}
+              >
+                Copy Summary
+              </button>
+              {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-block"
+                  onClick={() => void handleShareSummary(sessionSummary)}
+                >
+                  Share
+                </button>
+              )}
+              <button
+                type="button"
+                class="btn btn-secondary btn-block"
                 onClick={() => setSessionSummary(null)}
               >
                 Done
@@ -1509,6 +1707,14 @@ export function App() {
           </>
         )}
       </ModalDialog>
+
+      <PlateCalculatorModal
+        open={plateCalcTarget !== null}
+        initialWeightKg={plateCalcTarget?.weightKg ?? 0}
+        exerciseName={plateCalcTarget?.name ?? ''}
+        unit={state.settings.unit}
+        onClose={() => setPlateCalcTarget(null)}
+      />
     </div>
   );
 }

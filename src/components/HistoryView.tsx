@@ -141,33 +141,6 @@ function getDeltaDisplay(currentKg: number, baselineKg: number, unit: WeightUnit
   return diff === 0 ? 0 : diff;
 }
 
-const toggleGroupStyle = {
-  display: 'inline-flex',
-  padding: '2px',
-  borderRadius: '9px',
-  backgroundColor: 'var(--surface-alt)',
-  border: '1px solid var(--border)',
-  gap: '2px',
-  flexShrink: 0,
-};
-
-function getToggleButtonStyle(active: boolean) {
-  return {
-    font: 'inherit',
-    fontSize: '0.75rem',
-    fontWeight: 700,
-    minHeight: '30px',
-    padding: '0.2rem 0.55rem',
-    borderRadius: '7px',
-    border: 0,
-    cursor: 'pointer',
-    whiteSpace: 'nowrap' as const,
-    backgroundColor: active ? 'var(--accent)' : 'transparent',
-    color: active ? 'var(--accent-text)' : 'var(--muted)',
-    transition: 'background-color 0.15s ease, color 0.15s ease',
-  };
-}
-
 function WeeklyTrendChart({
   buckets,
   metric,
@@ -204,15 +177,10 @@ function WeeklyTrendChart({
 
   return (
     <svg
+      class="chart-svg"
       viewBox={`0 0 ${width} ${height}`}
       role="img"
       aria-label={summaryLabel}
-      style={{
-        display: 'block',
-        width: '100%',
-        height: 'auto',
-        fontVariantNumeric: 'tabular-nums',
-      }}
     >
       <line
         x1={padX}
@@ -224,6 +192,7 @@ function WeeklyTrendChart({
       />
       {showGoalLine && (
         <line
+          class="chart-goal-line"
           x1={padX}
           y1={goalY}
           x2={width - padX}
@@ -243,6 +212,7 @@ function WeeklyTrendChart({
         return (
           <g key={bucket.key}>
             <rect
+              class={val > 0 ? 'chart-bar' : 'chart-bar-empty'}
               x={x}
               y={y}
               width={barWidth}
@@ -254,6 +224,7 @@ function WeeklyTrendChart({
             />
             {val > 0 && (
               <text
+                class="chart-value-label"
                 x={cx}
                 y={y - 5}
                 text-anchor="middle"
@@ -265,6 +236,7 @@ function WeeklyTrendChart({
               </text>
             )}
             <text
+              class="chart-axis-label"
               x={cx}
               y={baselineY + 16}
               text-anchor="middle"
@@ -322,18 +294,9 @@ function PrSparkline({
   const latest = chronological[chronological.length - 1];
 
   return (
-    <div
-      style={{
-        backgroundColor: 'var(--surface)',
-        border: '1px solid var(--border)',
-        borderRadius: '8px',
-        padding: '0.45rem 0.625rem',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '0.25rem',
-      }}
-    >
+    <div class="sparkline-box">
       <svg
+        class="sparkline-svg"
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label={`${name} PR progression from ${formatWeightLabel(
@@ -342,14 +305,15 @@ function PrSparkline({
         )} to ${formatWeightLabel(latest.weightKg, unit)} across ${
           chronological.length
         } milestones`}
-        style={{
-          display: 'block',
-          width: '100%',
-          height: 'auto',
-        }}
       >
-        <polygon points={areaPoints} fill="var(--pr)" fill-opacity="0.12" />
+        <polygon
+          class="sparkline-area"
+          points={areaPoints}
+          fill="var(--pr)"
+          fill-opacity="0.12"
+        />
         <polyline
+          class="sparkline-line"
           fill="none"
           stroke="var(--pr)"
           stroke-width="2.25"
@@ -359,6 +323,7 @@ function PrSparkline({
         />
         {coords.map((p, idx) => (
           <circle
+            class="sparkline-dot"
             key={chronological[idx].id}
             cx={p.x}
             cy={p.y}
@@ -367,16 +332,7 @@ function PrSparkline({
           />
         ))}
       </svg>
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          gap: '0.5rem',
-          fontSize: '0.6875rem',
-          color: 'var(--muted)',
-          fontVariantNumeric: 'tabular-nums',
-        }}
-      >
+      <div class="sparkline-meta">
         <span>
           {formatShortDate(earliest.recordedAt)} · {formatWeightLabel(earliest.weightKg, unit)}
         </span>
@@ -497,29 +453,17 @@ export function HistoryView({
         <div class="stat-card">
           <span class="stat-value">{stats.totalSessions}</span>
           <span class="stat-label">Sessions</span>
-          <span
-            style={{
-              fontSize: '0.6875rem',
-              fontWeight: 600,
-              color: 'var(--muted)',
-              fontVariantNumeric: 'tabular-nums',
-              marginTop: '0.05rem',
-            }}
-          >
+          <span class="stat-sublabel">
             {stats.totalSets} {stats.totalSets === 1 ? 'set' : 'sets'}
           </span>
         </div>
         <div class="stat-card">
           <span class="stat-value">{stats.thisWeek}</span>
-          <span class="stat-label" style={{ textAlign: 'center' }}>
-            This Week
-          </span>
+          <span class="stat-label stat-label-center">This Week</span>
         </div>
         <div class="stat-card">
           <span class="stat-value">{stats.weeklyStreak}w</span>
-          <span class="stat-label" style={{ textAlign: 'center', lineHeight: 1.2 }}>
-            Streak (2+/wk)
-          </span>
+          <span class="stat-label stat-label-center">Streak (2+/wk)</span>
         </div>
         <div class="stat-card">
           <span class="stat-value">{prLog.length}</span>
@@ -527,26 +471,26 @@ export function HistoryView({
         </div>
       </section>
 
-      <section class="panel" aria-labelledby="weekly-trend-heading">
-        <div class="panel-header-row" style={{ flexWrap: 'wrap' }}>
+      <section class="panel chart-panel" aria-labelledby="weekly-trend-heading">
+        <div class="panel-header-row">
           <h2 id="weekly-trend-heading" class="panel-title">
             Last 8 Weeks
           </h2>
           {history.length > 0 && (
-            <div role="group" aria-label="Weekly trend metric" style={toggleGroupStyle}>
+            <div role="group" aria-label="Weekly trend metric" class="segmented-toggle">
               <button
                 type="button"
+                class={`segmented-btn ${chartMetric === 'sessions' ? 'segmented-btn-active' : ''}`}
                 aria-pressed={chartMetric === 'sessions'}
                 onClick={() => setChartMetric('sessions')}
-                style={getToggleButtonStyle(chartMetric === 'sessions')}
               >
                 Sessions
               </button>
               <button
                 type="button"
+                class={`segmented-btn ${chartMetric === 'sets' ? 'segmented-btn-active' : ''}`}
                 aria-pressed={chartMetric === 'sets'}
                 onClick={() => setChartMetric('sets')}
-                style={getToggleButtonStyle(chartMetric === 'sets')}
               >
                 Sets
               </button>
@@ -554,7 +498,7 @@ export function HistoryView({
           )}
         </div>
         {history.length === 0 ? (
-          <p class="empty-state" style={{ padding: '0.75rem 0.5rem' }}>
+          <p class="empty-state empty-state-compact">
             Log workouts to see your 8-week trend.
           </p>
         ) : (
@@ -599,17 +543,9 @@ export function HistoryView({
             </div>
           )}
           {isFiltered && (
-            <p
-              aria-live="polite"
-              style={{
-                margin: 0,
-                fontSize: '0.75rem',
-                color: 'var(--muted)',
-                fontVariantNumeric: 'tabular-nums',
-              }}
-            >
+            <p aria-live="polite" class="filter-summary">
               Showing{' '}
-              <strong style={{ color: 'var(--text)' }}>
+              <strong>
                 {filteredHistory.length} {filteredHistory.length === 1 ? 'session' : 'sessions'}
               </strong>
               {' · '}
@@ -692,25 +628,25 @@ export function HistoryView({
       </section>
 
       <section class="panel" aria-labelledby="pr-log-heading">
-        <div class="panel-header-row" style={{ flexWrap: 'wrap' }}>
+        <div class="panel-header-row">
           <h2 id="pr-log-heading" class="panel-title">
             PR Milestones ({filteredPrs.length})
           </h2>
           {filteredPrs.length > 0 && (
-            <div role="group" aria-label="PR milestones view" style={toggleGroupStyle}>
+            <div role="group" aria-label="PR milestones view" class="segmented-toggle">
               <button
                 type="button"
+                class={`segmented-btn ${prViewMode === 'timeline' ? 'segmented-btn-active' : ''}`}
                 aria-pressed={prViewMode === 'timeline'}
                 onClick={() => setPrViewMode('timeline')}
-                style={getToggleButtonStyle(prViewMode === 'timeline')}
               >
                 Timeline
               </button>
               <button
                 type="button"
+                class={`segmented-btn ${prViewMode === 'byExercise' ? 'segmented-btn-active' : ''}`}
                 aria-pressed={prViewMode === 'byExercise'}
                 onClick={() => setPrViewMode('byExercise')}
-                style={getToggleButtonStyle(prViewMode === 'byExercise')}
               >
                 By Exercise
               </button>
@@ -757,7 +693,7 @@ export function HistoryView({
             })}
           </ul>
         ) : (
-          <ul class="log-list">
+          <ul class="log-list pr-group-list">
             {groupedPrs.map((group, idx) => {
               const isExpanded = expandedExerciseKey === group.key;
               const panelId = `pr-group-panel-${idx}`;
@@ -765,48 +701,23 @@ export function HistoryView({
               const count = group.chronological.length;
 
               return (
-                <li
-                  key={group.key}
-                  class="log-item"
-                  style={{
-                    flexDirection: 'column',
-                    alignItems: 'stretch',
-                    padding: 0,
-                    gap: 0,
-                    overflow: 'hidden',
-                  }}
-                >
+                <li key={group.key} class="log-item accordion-item">
                   <button
                     type="button"
+                    class="accordion-trigger"
                     aria-expanded={isExpanded}
                     aria-controls={panelId}
                     onClick={() =>
                       setExpandedExerciseKey((prev) => (prev === group.key ? null : group.key))
                     }
-                    style={{
-                      font: 'inherit',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                      gap: '0.5rem',
-                      width: '100%',
-                      minHeight: '48px',
-                      padding: '0.625rem 0.75rem',
-                      border: 0,
-                      background: 'transparent',
-                      color: 'var(--text)',
-                      textAlign: 'left',
-                      cursor: 'pointer',
-                    }}
                   >
-                    <div class="log-main">
+                    <div class="log-main accordion-main">
                       <strong>{group.displayName}</strong>
                       <span class="log-meta">
                         {count} {count === 1 ? 'milestone' : 'milestones'}
                       </span>
                     </div>
-                    <div class="log-right">
+                    <div class="log-right accordion-right">
                       <div class="log-stats">
                         <span class="badge badge-pr">
                           {formatWeightLabel(group.latest.weightKg, unit)}
@@ -823,31 +734,14 @@ export function HistoryView({
                           <span class="badge">0 {unit.toUpperCase()}</span>
                         ) : null}
                       </div>
-                      <span
-                        aria-hidden="true"
-                        style={{
-                          fontSize: '0.875rem',
-                          color: 'var(--muted)',
-                          width: '1rem',
-                          textAlign: 'center',
-                        }}
-                      >
+                      <span class="accordion-chevron" aria-hidden="true">
                         {isExpanded ? '▾' : '▸'}
                       </span>
                     </div>
                   </button>
 
                   {isExpanded && (
-                    <div
-                      id={panelId}
-                      style={{
-                        borderTop: '1px dashed var(--border)',
-                        padding: '0.625rem 0.75rem 0.75rem',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '0.5rem',
-                      }}
-                    >
+                    <div id={panelId} class="accordion-panel">
                       {count >= 2 && (
                         <PrSparkline
                           name={group.displayName}
@@ -855,18 +749,11 @@ export function HistoryView({
                           unit={unit}
                         />
                       )}
-                      <ul class="log-list">
+                      <ul class="log-list log-list-nested">
                         {group.newestFirst.map((pr) => {
                           const deltaDisplay = getDeltaDisplay(pr.weightKg, pr.previousKg, unit);
                           return (
-                            <li
-                              key={pr.id}
-                              class="log-item"
-                              style={{
-                                backgroundColor: 'var(--surface)',
-                                padding: '0.5rem 0.625rem',
-                              }}
-                            >
+                            <li key={pr.id} class="log-item log-item-nested">
                               <div class="log-main">
                                 <span class="log-meta">{formatDate(pr.recordedAt)}</span>
                               </div>

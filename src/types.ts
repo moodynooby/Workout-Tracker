@@ -75,6 +75,7 @@ export interface SessionSummaryData {
   leveledUpTo: number | null;
   nextSplitIndex: number | null;
   nextSplitName: string | null;
+  completedAt?: string;
 }
 
 export interface SyncConflictData {

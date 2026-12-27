@@ -9,7 +9,6 @@ interface ExerciseCardProps {
   defaultRestSeconds?: number;
   isNextUp: boolean;
   collapseWhenDone: boolean;
-  lastSessionHint?: string;
   onIncrementSet: () => void;
   onDecrementSet: () => void;
   onSetCompletedCount: (count: number) => void;
@@ -17,6 +16,7 @@ interface ExerciseCardProps {
   onUpdateWorkingWeight: (weightKg: number | undefined) => void;
   onUpdateDetails: (patch: Partial<Pick<Exercise, 'restSeconds' | 'notes'>>) => void;
   onStartRest: (seconds: number, label: string) => void;
+  onOpenPlateCalculator?: (weightKg: number, exerciseName: string) => void;
 }
 
 export function ExerciseCard({
@@ -26,7 +26,6 @@ export function ExerciseCard({
   defaultRestSeconds,
   isNextUp,
   collapseWhenDone,
-  lastSessionHint,
   onIncrementSet,
   onDecrementSet,
   onSetCompletedCount,
@@ -34,6 +33,7 @@ export function ExerciseCard({
   onUpdateWorkingWeight,
   onUpdateDetails,
   onStartRest,
+  onOpenPlateCalculator,
 }: ExerciseCardProps) {
   const isComplete = exercise.completedSets >= exercise.sets;
   const bonusSets = Math.max(0, exercise.completedSets - exercise.sets);
@@ -193,9 +193,6 @@ export function ExerciseCard({
             )}
           </div>
           <span class="exercise-target">{targetText}</span>
-          {lastSessionHint && (
-            <span class="last-session-hint">{lastSessionHint}</span>
-          )}
         </div>
 
         <div class="exercise-header-right">
@@ -307,6 +304,28 @@ export function ExerciseCard({
                 aria-label={`Start ${exercise.restSeconds} second rest for ${exercise.name}`}
               >
                 Rest {exercise.restSeconds}s
+              </button>
+            )}
+
+            {onOpenPlateCalculator && !isTimed && (
+              <button
+                type="button"
+                class="meta-pill"
+                onClick={() => onOpenPlateCalculator(exercise.workingWeight || exercise.pr || 20, exercise.name)}
+                aria-label={`Open plate calculator for ${exercise.name}`}
+              >
+                Plates
+              </button>
+            )}
+
+            {exercise.completedSets > 0 && (
+              <button
+                type="button"
+                class="meta-pill"
+                onClick={() => onSetCompletedCount(0)}
+                aria-label={`Reset completed sets for ${exercise.name}`}
+              >
+                Reset
               </button>
             )}
 

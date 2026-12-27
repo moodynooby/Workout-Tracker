@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { AVAILABLE_ICONS, MAX_WORKOUT_SPLITS, STARTER_TEMPLATES } from '../data/defaults';
 import { makeId, parseImportedState } from '../storage';
+import { formatWeightValue } from '../utils/units';
 import type {
   AppSettings,
   Exercise,
@@ -15,9 +16,45 @@ import { ConfirmDialog } from './ConfirmDialog';
 type TemplateKey = keyof typeof STARTER_TEMPLATES;
 
 const REST_PRESETS = [60, 90, 120, 180] as const;
+const FORMULA_INJECTION_RE = /^[=+\-@\t\r]/;
 
 function clampRestSeconds(value: number): number {
   return Math.max(15, Math.min(600, Math.round(value)));
+}
+
+function csvCell(value: string | number | undefined | null): string {
+  if (value === undefined || value === null) return '';
+  let str = String(value);
+  if (typeof value === 'string' && FORMULA_INJECTION_RE.test(str)) {
+    str = `'${str}`;
+  } else if (typeof value === 'number' && !Number.isFinite(value)) {
+    return '';
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function buildCsv(
+  headers: readonly string[],
+  rows: ReadonlyArray<ReadonlyArray<string | number | undefined | null>>
+): string {
+  const lines = [
+    headers.map(csvCell).join(','),
+    ...rows.map((row) => row.map(csvCell).join(',')),
+  ];
+  return `${lines.join('\r\n')}\r\n`;
+}
+
+function downloadBlob(content: string, mimeType: string, filename: string): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 interface WorkoutEditorProps {
@@ -128,6 +165,47 @@ export function WorkoutEditor({
     setNewSplitName('');
     setSplitNameError('');
     onNotify(`Added split "${trimmed}"`);
+  };
+
+  const duplicateSplit = (idx: number) => {
+    const source = state.workouts[idx];
+    if (!source) return;
+    if (state.workouts.length >= MAX_WORKOUT_SPLITS) {
+      onNotify(`Maximum of ${MAX_WORKOUT_SPLITS} splits reached.`);
+      return;
+    }
+    const prevWorkouts = state.workouts;
+    const prevActiveIndex = state.activeSplitIndex;
+    const activeSplitId = prevWorkouts[prevActiveIndex]?.id;
+    const copySuffix = ' (Copy)';
+    const maxBaseLength = 80 - copySuffix.length;
+    const copyName = `${source.name.slice(0, maxBaseLength).trimEnd()}${copySuffix}`;
+    const copy: WorkoutSplit = {
+      id: makeId('split'),
+      name: copyName,
+      exercises: source.exercises.map((ex) => ({
+        ...ex,
+        id: makeId('ex'),
+        completedSets: 0,
+      })),
+    };
+    const next = [...prevWorkouts];
+    const insertIdx = idx + 1;
+    next.splice(insertIdx, 0, copy);
+    const nextActiveIndex = activeSplitId
+      ? next.findIndex((w) => w.id === activeSplitId)
+      : prevActiveIndex;
+    setSelectedSplitIdx(insertIdx);
+    setExpandedExId(null);
+    onUpdateWorkouts(next, nextActiveIndex >= 0 ? nextActiveIndex : prevActiveIndex);
+    onNotify(`Duplicated "${source.name}"`, () => {
+      onUpdateWorkouts(prevWorkouts, prevActiveIndex);
+      setSelectedSplitIdx(Math.min(idx, Math.max(0, prevWorkouts.length - 1)));
+    });
+    window.requestAnimationFrame(() => {
+      const tab = document.getElementById(`editor-split-tab-${copy.id}`);
+      tab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
   };
 
   const confirmDeleteSplit = (idx: number) => {
@@ -242,14 +320,55 @@ export function WorkoutEditor({
   };
 
   const exportJson = () => {
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `workout-tracker-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(
+      JSON.stringify(state, null, 2),
+      'application/json',
+      `workout-tracker-backup-${new Date().toISOString().slice(0, 10)}.json`
+    );
     onNotify('Exported backup JSON');
+  };
+
+  const exportSessionsCsv = () => {
+    if (state.history.length === 0) return;
+    const csv = buildCsv(
+      ['date', 'split', 'sets_completed', 'sets_target', 'duration_seconds', 'prs_hit', 'exp_earned'],
+      state.history.map((entry) => [
+        entry.completedAt,
+        entry.splitName,
+        entry.totalSetsCompleted,
+        entry.totalSetsTarget,
+        entry.durationSeconds ?? '',
+        entry.prsHit ?? '',
+        entry.expEarned,
+      ])
+    );
+    downloadBlob(
+      csv,
+      'text/csv;charset=utf-8',
+      `workout-tracker-sessions-${new Date().toISOString().slice(0, 10)}.csv`
+    );
+    onNotify('Exported sessions CSV');
+  };
+
+  const exportPrsCsv = () => {
+    if (state.prLog.length === 0) return;
+    const unit = state.settings.unit;
+    const csv = buildCsv(
+      ['date', 'exercise', 'weight', 'previous', 'unit'],
+      state.prLog.map((pr) => [
+        pr.recordedAt,
+        pr.exerciseName,
+        formatWeightValue(pr.weightKg, unit),
+        formatWeightValue(pr.previousKg, unit),
+        unit,
+      ])
+    );
+    downloadBlob(
+      csv,
+      'text/csv;charset=utf-8',
+      `workout-tracker-prs-${new Date().toISOString().slice(0, 10)}.csv`
+    );
+    onNotify('Exported PRs CSV');
   };
 
   const handleImportFile = async (e: Event) => {
@@ -382,8 +501,7 @@ export function WorkoutEditor({
                 min="15"
                 max="600"
                 step="5"
-                class="text-input"
-                style={{ width: '5.5rem' }}
+                class="text-input rest-input-narrow"
                 value={state.settings.defaultRestSeconds}
                 onChange={(e) => {
                   const input = e.target as HTMLInputElement;
@@ -554,7 +672,7 @@ export function WorkoutEditor({
               </button>
             </div>
 
-            <div class="editor-ex-actions" style={{ marginTop: '0.5rem' }}>
+            <div class="editor-ex-actions split-actions-row">
               <button
                 type="button"
                 class="btn btn-sm btn-secondary"
@@ -574,6 +692,19 @@ export function WorkoutEditor({
                 title="Move split right"
               >
                 Move Right →
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                onClick={() => duplicateSplit(safeSplitIdx)}
+                disabled={state.workouts.length >= MAX_WORKOUT_SPLITS}
+                title={
+                  state.workouts.length >= MAX_WORKOUT_SPLITS
+                    ? `Maximum of ${MAX_WORKOUT_SPLITS} splits reached`
+                    : 'Duplicate split'
+                }
+              >
+                Duplicate Split
               </button>
               {onJumpToSplit && (
                 <button
@@ -596,7 +727,7 @@ export function WorkoutEditor({
             <div class="editor-exercise-list">
               {split.exercises.length === 0 ? (
                 <div class="empty-state">
-                  <p style={{ margin: '0 0 0.75rem' }}>No exercises in {split.name} yet.</p>
+                  <p class="empty-state-msg">No exercises in {split.name} yet.</p>
                   <button type="button" class="btn btn-sm btn-primary" onClick={addExercise}>
                     + Add Exercise
                   </button>
@@ -861,8 +992,7 @@ export function WorkoutEditor({
                               </label>
                               <select
                                 id={`move-split-${ex.id}`}
-                                class="select-input"
-                                style={{ width: 'auto', minHeight: '36px', padding: '0.25rem 0.5rem' }}
+                                class="select-input move-split-select"
                                 value={moveTargetSplitId}
                                 onChange={(e) =>
                                   setMoveTargetSplitId((e.target as HTMLSelectElement).value)
@@ -910,6 +1040,24 @@ export function WorkoutEditor({
             Export JSON
           </button>
 
+          <button
+            type="button"
+            class="btn btn-secondary"
+            onClick={exportSessionsCsv}
+            disabled={state.history.length === 0}
+          >
+            Sessions CSV
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-secondary"
+            onClick={exportPrsCsv}
+            disabled={state.prLog.length === 0}
+          >
+            PRs CSV
+          </button>
+
           <label class="btn btn-secondary file-btn">
             Import JSON
             <input type="file" accept="application/json" class="visually-hidden" onChange={handleImportFile} />
@@ -925,8 +1073,8 @@ export function WorkoutEditor({
           </p>
         )}
         {onApplyTemplate && (
-          <div class="field-group" style={{ marginTop: '0.5rem' }}>
-            <h3 style={{ margin: '0 0 0.25rem', fontSize: '0.9375rem' }}>Load Starter Template</h3>
+          <div class="field-group template-library-section">
+            <h3 class="subsection-title">Load Starter Template</h3>
             <div class="template-grid">
               {(Object.keys(STARTER_TEMPLATES) as TemplateKey[]).map((key) => (
                 <button
